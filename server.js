@@ -1,0 +1,1543 @@
+'use strict';
+/* TurboTrade AI · Sinais na nuvem
+   Roda 24h num servidor: conecta na Deriv, gera sinais e opera (Sinais, Matrix, Rainha dos Dígitos e Preferido dos Traders).
+   Variáveis de ambiente: DERIV_TOKEN, DERIV_APP_ID, PAINEL_SENHA, ACCOUNT_TYPE (demo|real), CONFIRM_REAL=SIM (só p/ real),
+   AUTO_ON_START=1 (opcional), DATA_DIR (opcional), PORT (automático). */
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
+const WebSocket = require('ws');
+
+const PORT = Number(process.env.PORT) || 3000;
+const TOKEN = (process.env.DERIV_TOKEN || '').trim();
+const APP_ID = (process.env.DERIV_APP_ID || '').trim();
+const ACC_TYPE = (process.env.ACCOUNT_TYPE || 'demo').trim().toLowerCase();
+const SENHA = process.env.PAINEL_SENHA || '';
+const API_BASE = process.env.DERIV_API_BASE || 'https://api.derivws.com';
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const AUTO_ON_START = process.env.AUTO_ON_START === '1';
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+if (!SENHA || SENHA.length < 6) { console.error('ERRO: defina PAINEL_SENHA (mínimo 6 caracteres) nas variáveis de ambiente.'); process.exit(1); }
+if (ACC_TYPE !== 'demo' && ACC_TYPE !== 'real') { console.error('ERRO: ACCOUNT_TYPE deve ser demo ou real.'); process.exit(1); }
+
+const SYMBOLS = [
+  { symbol: 'R_10', name: 'Volatility 10 Index' }, { symbol: 'R_25', name: 'Volatility 25 Index' },
+  { symbol: 'R_50', name: 'Volatility 50 Index' }, { symbol: 'R_75', name: 'Volatility 75 Index' },
+  { symbol: 'R_100', name: 'Volatility 100 Index' }, { symbol: '1HZ10V', name: 'Volatility 10 (1s)' },
+  { symbol: '1HZ25V', name: 'Volatility 25 (1s)' }, { symbol: '1HZ50V', name: 'Volatility 50 (1s)' },
+  { symbol: '1HZ75V', name: 'Volatility 75 (1s)' }, { symbol: '1HZ100V', name: 'Volatility 100 (1s)' },
+];
+
+/* ---------- SNIPER · laboratório estatístico (somente observação, sem ordens) ---------- */
+const SNIPER_FILE = path.join(DATA_DIR, 'sniper-lab.json');
+let sniperSaved = {};
+try { sniperSaved = JSON.parse(fs.readFileSync(SNIPER_FILE, 'utf8')); } catch (e) {}
+const sniper = {
+  enabled: sniperSaved.enabled !== false,
+  startedAt: Number(sniperSaved.startedAt) || Date.now(),
+  data: {},
+  stats: (sniperSaved.stats && typeof sniperSaved.stats === 'object') ? sniperSaved.stats : {},
+  lastSave: 0,
+  tradeEnabled: false, pending: false, cur: null, lastOp: 0, to: null,
+  pl: Number(sniperSaved.trade && sniperSaved.trade.pl) || 0,
+  wins: Number(sniperSaved.trade && sniperSaved.trade.wins) || 0,
+  losses: Number(sniperSaved.trade && sniperSaved.trade.losses) || 0,
+  log: Array.isArray(sniperSaved.trade && sniperSaved.trade.log) ? sniperSaved.trade.log.slice(0,30) : [],
+  hourStart: Date.now(), hourCount: 0, halt: '', fails: 0, bad: {},
+};
+const SNIPER_METHODS = [
+  { id: 'even_majority', name: 'Dígitos · Par/Ímpar por maioria', family: 'DIGITS' },
+  { id: 'over1_base', name: 'Dígitos · Over 1 (referência)', family: 'DIGITS' },
+  { id: 'under8_base', name: 'Dígitos · Under 8 (referência)', family: 'DIGITS' },
+  { id: 'match_mode', name: 'Dígitos · Matches (dígito modal)', family: 'DIGITS' },
+  { id: 'diff_mode', name: 'Dígitos · Differs (dígito modal)', family: 'DIGITS' },
+  { id: 'rise_momentum', name: 'Rise/Fall · Momentum 5 ticks', family: 'RISE_FALL' },
+  { id: 'rise_reversal', name: 'Rise/Fall · Reversão 5 ticks', family: 'RISE_FALL' },
+];
+function sniperStat(sym, id) {
+  const key = sym + ':' + id;
+  return sniper.stats[key] || (sniper.stats[key] = { n: 0, w: 0, l: 0, flat: 0 });
+}
+function sniperRecord(sym, id, won, flat = false) {
+  const st = sniperStat(sym, id);
+  if (flat) { st.flat++; return; }
+  st.n++; if (won) st.w++; else st.l++;
+}
+function sniperTick(sym, quote, pip) {
+  if (!sniper.enabled || !Number.isFinite(quote)) return;
+  const a = sniper.data[sym] || (sniper.data[sym] = []);
+  if (a.length >= 30) {
+    const prev = a[a.length - 1], dg = Number(quote.toFixed(pip).slice(-1));
+    const recent = a.slice(-50), even = recent.filter(x => x.d % 2 === 0).length;
+    const modeCounts = Array(10).fill(0); recent.forEach(x => modeCounts[x.d]++);
+    let mode = 0; for (let i = 1; i < 10; i++) if (modeCounts[i] > modeCounts[mode]) mode = i;
+    const parityPickEven = even >= recent.length / 2;
+    sniperRecord(sym, 'even_majority', (dg % 2 === 0) === parityPickEven);
+    sniperRecord(sym, 'over1_base', dg > 1);
+    sniperRecord(sym, 'under8_base', dg < 8);
+    sniperRecord(sym, 'match_mode', dg === mode);
+    sniperRecord(sym, 'diff_mode', dg !== mode);
+    const changes = a.slice(-6).map((x, i, z) => i ? Math.sign(x.q - z[i - 1].q) : 0).filter(x => x !== 0);
+    if (changes.length >= 3) {
+      const up = changes.filter(x => x > 0).length, down = changes.length - up;
+      const momentumUp = up >= down;
+      const move = Math.sign(quote - prev.q);
+      if (!move) { sniperRecord(sym, 'rise_momentum', false, true); sniperRecord(sym, 'rise_reversal', false, true); }
+      else {
+        sniperRecord(sym, 'rise_momentum', (move > 0) === momentumUp);
+        sniperRecord(sym, 'rise_reversal', (move > 0) !== momentumUp);
+      }
+    }
+  }
+  a.push({ q: quote, d: Number(quote.toFixed(pip).slice(-1)) });
+  if (a.length > 600) a.shift();
+  if(sniper.tradeEnabled)sniperScan();
+}
+function sniperPersist() {
+  const now = Date.now(); if (now - sniper.lastSave < 30000) return;
+  sniper.lastSave = now;
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(SNIPER_FILE, JSON.stringify({ enabled: sniper.enabled, startedAt: sniper.startedAt, stats: sniper.stats, trade: { pl: sniper.pl, wins: sniper.wins, losses: sniper.losses, log: sniper.log } })); }
+  catch (e) { log('[sniper] falha ao salvar laboratório:', e.message); }
+}
+function sniperView() {
+  const rows = [];
+  SYMBOLS.forEach(s => SNIPER_METHODS.forEach(m => {
+    const st = sniperStat(s.symbol, m.id);
+    rows.push({ symbol: s.symbol, name: s.name, method: m.id, label: m.name, family: m.family, n: st.n, w: st.w, l: st.l, flat: st.flat, hit: st.n ? st.w / st.n : null });
+  }));
+  const totals = { n: 0, w: 0, l: 0, flat: 0 };
+  rows.forEach(r => { totals.n += r.n; totals.w += r.w; totals.l += r.l; totals.flat += r.flat; });
+  const ranking = SNIPER_METHODS.map(m => {
+    const z = rows.filter(r => r.method === m.id), n = z.reduce((a, x) => a + x.n, 0), w = z.reduce((a, x) => a + x.w, 0), l = z.reduce((a, x) => a + x.l, 0), flat = z.reduce((a, x) => a + x.flat, 0);
+    return { id: m.id, label: m.name, family: m.family, n, w, l, flat, hit: n ? w / n : null, ready: n >= 500 && (w / Math.max(1, n)) > .5 };
+  }).sort((a, b) => (b.hit || 0) - (a.hit || 0));
+  return { enabled: sniper.enabled, startedAt: sniper.startedAt, totals, ranking, rows: rows.filter(r => r.n || r.flat).sort((a, b) => (b.hit || 0) - (a.hit || 0)).slice(0, 24), minSample: 500, mode: 'DEMO_COM_VALIDACAO', trade: { enabled:sniper.tradeEnabled, pending:sniper.pending, pl:sniper.pl, wins:sniper.wins, losses:sniper.losses, halt:sniper.halt, stake:SNIPER_STAKE, stopLoss:SNIPER_SL, takeProfit:SNIPER_TP, maxHour:SNIPER_MAX_HOUR, log:sniper.log.slice(0,12), account:accType } };
+}
+
+
+/* ---------- SNIPER DEMO AUTO · stake fixa, sem gale ---------- */
+const SNIPER_STAKE = 0.35, SNIPER_SL = 2.00, SNIPER_TP = 2.00, SNIPER_MAX_HOUR = 6;
+function sniperWilson(st, z=1.645) {
+  const n=st.n||0; if(n<120)return 0;
+  const p=st.w/n, z2=z*z, den=1+z2/n;
+  return Math.max(0,(p+z2/(2*n)-z*Math.sqrt((p*(1-p)+z2/(4*n))/n))/den);
+}
+function sniperPrediction(sym) {
+  const a=sniper.data[sym]||[]; if(a.length<50)return null;
+  const recent=a.slice(-50), even=recent.filter(x=>x.d%2===0).length;
+  const counts=Array(10).fill(0); recent.forEach(x=>counts[x.d]++);
+  let mode=0; for(let i=1;i<10;i++)if(counts[i]>counts[mode])mode=i;
+  const changes=a.slice(-6).map((x,i,z)=>i?Math.sign(x.q-z[i-1].q):0).filter(Boolean);
+  const ups=changes.filter(x=>x>0).length, downs=changes.length-ups;
+  const momentumUp=ups>=downs;
+  const choices=[
+    {id:'even_majority',type:even>=25?'DIGITEVEN':'DIGITODD',label:even>=25?'Even':'Odd',barrier:null},
+    {id:'over1_base',type:'DIGITOVER',label:'Over 1',barrier:'1'},
+    {id:'under8_base',type:'DIGITUNDER',label:'Under 8',barrier:'8'},
+    {id:'match_mode',type:'DIGITMATCH',label:'Matches '+mode,barrier:String(mode)},
+    {id:'diff_mode',type:'DIGITDIFF',label:'Differs '+mode,barrier:String(mode)},
+  ];
+  if(changes.length>=3){choices.push({id:'rise_momentum',type:momentumUp?'CALL':'PUT',label:momentumUp?'Rise':'Fall',barrier:null});choices.push({id:'rise_reversal',type:momentumUp?'PUT':'CALL',label:momentumUp?'Fall (reversão)':'Rise (reversão)',barrier:null});}
+  const scored=choices.map(c=>{const st=sniperStat(sym,c.id);return {...c,n:st.n,w:st.w,hit:st.n?st.w/st.n:0,lb:sniperWilson(st)};})
+    .filter(c=>c.n>=120 && c.lb>0 && (sniper.bad[sym+':'+c.id]||0)<=Date.now()).sort((a,b)=>b.lb-a.lb);
+  return scored[0]||null;
+}
+function sniperLog(type,msg,extra={}) {
+  sniper.log.unshift({t:nowT(),type,msg,...extra}); sniper.log=sniper.log.slice(0,30);
+  log('[sniper]',type,msg);
+}
+function sniperRelease(cool=15000) {
+  clearTimeout(sniper.to); sniper.pending=false; sniper.cur=null; owner=null; sniper.lastOp=Date.now();
+  if(cool)sniper.lastOp=Date.now()+Math.max(0,cool-15000);
+}
+function sniperHalt(reason) {
+  sniper.tradeEnabled=false; sniper.halt=reason; sniperLog('stop',reason); sniperPersist();
+}
+function sniperScan() {
+  if(!sniper.enabled||!sniper.tradeEnabled||sniper.pending||anyPending()||!authorized||!ws||ws.readyState!==1)return;
+  if(accType!=='demo'){sniperHalt('Bloqueado: Sniper só pode operar na conta DEMO.');return;}
+  const now=Date.now();
+  if(now-sniper.hourStart>=3600000){sniper.hourStart=now;sniper.hourCount=0;}
+  if(sniper.pl<=-SNIPER_SL){sniperHalt('Stop Loss da sessão atingido (−$'+SNIPER_SL.toFixed(2)+').');return;}
+  if(sniper.pl>=SNIPER_TP){sniperHalt('Meta da sessão atingida (+$'+SNIPER_TP.toFixed(2)+').');return;}
+  if(sniper.hourCount>=SNIPER_MAX_HOUR){if(!sniper.halt)sniper.halt='Limite de '+SNIPER_MAX_HOUR+' entradas por hora atingido.';return;}
+  if(now-sniper.lastOp<20000)return;
+  if(balance<SNIPER_STAKE){sniperHalt('Saldo demo insuficiente para a entrada mínima.');return;}
+  let best=null;
+  for(const S of SYMBOLS){
+    const c=sniperPrediction(S.symbol); if(!c)continue;
+    if(!best||c.lb>best.c.lb)best={S,c};
+  }
+  if(!best)return;
+  const {S,c}=best;
+  sniper.pending=true; owner='sn';
+  const req={proposal:1,amount:SNIPER_STAKE,basis:'stake',contract_type:c.type,currency,duration:1,duration_unit:'t',underlying_symbol:S.symbol,passthrough:{sn:1}};
+  if(c.barrier!==null)req.barrier=c.barrier;
+  sniper.cur={sym:S.symbol,name:S.name,method:c.id,label:c.label,lb:c.lb,n:c.n,stake:SNIPER_STAKE,req,bought:false};
+  sniperLog('scan',S.name+' · '+c.label+' · amostra '+c.n+' · limite inferior 90% '+(c.lb*100).toFixed(1)+'% · pedindo payout à Deriv.');
+  try{ws.send(JSON.stringify(req));}catch(e){sniperFail('Falha ao pedir proposta à Deriv.');return;}
+  clearTimeout(sniper.to);sniper.to=setTimeout(()=>{if(sniper.pending)sniperFail('Tempo esgotado aguardando proposta/compra.');},12000);
+}
+function sniperProposal(m) {
+  const c=sniper.cur;if(!c||!sniper.pending)return false;
+  if(!sniper.tradeEnabled||accType!=='demo'){sniperFail('Compra cancelada: conta não está em DEMO ou Sniper foi desligado.');return false;}
+  const ask=Number(m.proposal.ask_price),payout=Number(m.proposal.payout),ratio=ask>0?payout/ask:0,ev=c.hit*ratio-1,lowerEv=c.lb*ratio-1;
+  if(!(ask>0)||ask>SNIPER_STAKE+0.001||ask>balance||!Number.isFinite(ev)||ev<-.025){
+    sniperLog('skip',c.name+' · '+c.label+' recusado · EV conservador '+(Number.isFinite(ev)?(ev*100).toFixed(1):'--')+'% · payout x'+(ratio||0).toFixed(2));
+    sniper.bad[c.sym+':'+c.method]=Date.now()+120000;
+    sniperRelease(15000);return false;
+  }
+  c.ask=ask;c.payout=payout;c.ratio=ratio;c.ev=ev;c.lowerEv=lowerEv;
+  sniperLog('buy',c.name+' · '+c.label+' · $'+ask.toFixed(2)+' · EV histórico '+(ev*100).toFixed(1)+'% · limite inferior '+(lowerEv*100).toFixed(1)+'%');
+  return true;
+}
+function sniperBought(m) {
+  const c=sniper.cur;if(!c||!sniper.pending)return;
+  c.bought=true;c.cid=m.buy.contract_id;c.paid=Number(m.buy.buy_price)||c.ask;sniper.hourCount++;
+  clearTimeout(sniper.to);sniper.to=setTimeout(()=>{if(sniper.pending&&sniper.cur&&sniper.cur.bought)sniperHalt('Contrato comprado, mas resultado não chegou. Verifique o histórico da Deriv.');},90000);
+  sniperLog('open','COMPRA DEMO CONFIRMADA #'+c.cid+' · '+c.name+' · '+c.label+' · $'+c.paid.toFixed(2));
+}
+function sniperOnResult(c) {
+  const cur=sniper.cur;if(!cur||!cur.bought)return;
+  clearTimeout(sniper.to);const profit=Number(c.profit)||0,won=profit>0;
+  sniper.pl=sgR(sniper.pl+profit);sniper[won?'wins':'losses']++;
+  sniperLog(won?'win':'loss',(won?'WIN':'LOSS')+' · '+cur.name+' · '+cur.label+' · resultado '+(profit>=0?'+':'')+'$'+profit.toFixed(2),{profit,symbol:cur.sym,method:cur.method});
+  sniper.pending=false;sniper.cur=null;owner=null;sniper.lastOp=Date.now();sniper.fails=0;
+  if(sniper.pl<=-SNIPER_SL)sniperHalt('Stop Loss da sessão atingido.');
+  else if(sniper.pl>=SNIPER_TP)sniperHalt('Meta da sessão atingida.');
+  sniperPersist();
+}
+function sniperFail(msg) {
+  const bought=!!(sniper.cur&&sniper.cur.bought);sniperLog('error',msg);sniperRelease(30000);sniper.fails++;
+  if(bought||sniper.fails>=3)sniperHalt(msg+' · entradas pausadas por segurança.');
+}
+
+/* ---------- estado e persistência ---------- */
+const sgDef = { type: 'DIGIT', prof: 'aggressive', base: .35, stake: .35, mart: 2.1, stop: 250, autoMul: true, auto: false, vOn: false, vN: 2, gOn: true, gN: 2, mOn: false, mN: 5, syms: {} };
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+let saved = {};
+try { saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch (e) {}
+let accType = (saved.acct === 'real' || saved.acct === 'demo') ? saved.acct : ACC_TYPE;   // conta ativa (trocável no painel)
+const sgStats = (saved.stats && typeof saved.stats === 'object') ? saved.stats : {};   // contador de acertos por conta (demo/real)
+const stz = () => sgStats[accType] || (sgStats[accType] = { rw: 0, rl: 0, vw: 0, vl: 0 });
+const sg = Object.assign({}, sgDef, saved.cfg || {});
+sg.auto = AUTO_ON_START ? !!sg.auto : false;           // por segurança, reinício do servidor não religa o Auto-Trade
+sg.pl = Number(saved.pl) || 0; sg.h = Array.isArray(saved.h) ? saved.h.slice(0, 30) : [];
+sg.q = []; sg.uid = 0; sg.sigs = []; sg.d = {}; sg.p = {}; sg.key = null; sg.to = null;
+sg.mL = 0; sg.vc = 0; sg.vReal = false; sg.vp = []; sg.cycStop = false; sg.cycL = 0; sg.msg = { t: '', ts: 0 };
+if (!Object.values(sg.syms).some(Boolean)) SYMBOLS.forEach(s => sg.syms[s.symbol] = true);
+let sgPending = false, lastTrade = null, owner = null;   // owner: quem tem a operação em andamento ('sg', 'mx', 'rn', 'pt' ou 'ai')
+const sgR = n => Math.round(n * 100) / 100;
+let saveT = null;
+function sgSave() {
+  clearTimeout(saveT);
+  saveT = setTimeout(() => {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const cfg = {}; Object.keys(sgDef).forEach(k => cfg[k] = sg[k]);
+      fs.writeFileSync(STATE_FILE, JSON.stringify({ cfg, pl: sg.pl, h: sg.h, acct: accType, stats: sgStats, mx: { cfg: mx.cfg, pl: mx.pl, st: mx.st, log: mx.log, seq: mx.seq }, rn: engSave(rn), pt: engSave(pt), ai: engSave(ai) }));
+    } catch (e) { log('Falha ao salvar estado:', e.message); }
+  }, 300);
+}
+function sgToast(m) { sg.msg = { t: m, ts: Date.now() }; log('[sinais]', m); }
+
+/* ---------- motor de sinais (idêntico ao do site) ---------- */
+const sgP={max:{min:.9,n:3,mp:1.5,tiers:['green']},aggressive:{min:.5,n:8,mp:.7,tiers:['white','blue','green','gold']},balanced:{min:.7,n:5,mp:.9,tiers:['green','gold']},safe:{min:.85,n:3,mp:1.5,tiers:['green']}};
+const sgTC={white:'#e5e7eb',blue:'#3b82f6',gold:'#f5b301',green:'#22c55e'};
+/* ===== Motor de dígitos (portado do Turbo Signals) — dígitos: mais recente primeiro ===== */
+const sgW={white:.2,blue:.4,green:.6,gold:.8,red:1},sgGI={red:'green',gold:'gold',green:'blue',blue:'white',white:'white'},sgPI={white:.4,blue:.6,gold:.8,green:1};
+const sgRT={O:{1:1.19,2:1.35,3:1.56,4:1.85,5:2.26,6:2.92,7:4.13,8:7.04},U:{1:7.04,2:4.13,3:2.92,4:2.26,5:1.85,6:1.56,7:1.35,8:1.19}};
+// [tipo, pagamento, extra, [limiar,nível] agressivo, equilibrado, seguro]
+const sgPat=[
+ ['par',1.85,{},[8,'green'],[12,'red'],[16,'red']],
+ ['rng',1.85,{u:5,o:4},[10,'green'],[14,'red'],[18,'red']],['rng',1.85,{u:7,o:3},[6,'green'],[8,'red'],[10,'red']],['rng',1.85,{u:8,o:2},[4,'green'],[6,'red'],[8,'red']],
+ ['rng',1.35,{u:7,o:2},[5,'blue'],[7,'green'],[9,'red']],['rng',1.19,{u:8,o:1},[4,'white'],[6,'blue'],[8,'green']],
+ ['int',1.85,{},[6,'green'],[8,'red'],[10,'red']],['fpar',1.85,{lb:100},[52,'green'],[54,'red'],[56,'red']],
+ ['same',1.06,{},[2,'green'],[3,'red'],[4,'red']],['rise',1.85,{},[5,'green'],[6,'red'],[7,'red']],['gap',1.85,{g:6},[4,'green'],[5,'red'],[6,'red']],
+ ['rf',1.85,{u:5,o:4,lb:100},[52,'green'],[55,'red'],[58,'red']],['rf',1.35,{u:7,o:2,lb:100},[52,'blue'],[55,'green'],[58,'red']],['rf',1.19,{u:8,o:1,lb:100},[52,'white'],[55,'blue'],[58,'green']],
+ ['rep',1.06,{lb:10},[5,'green'],[6,'red'],[7,'red']],['clu',1.85,{n:20},[12,'green'],[14,'red'],[16,'red']],['osc',1.85,{},[6,'green'],[8,'red'],[8,'red']]];
+sgPat[sgPat.length-1][4]=[7,'red'];
+function sgEval(d,pt,th,tier){
+ const [k,pay,x]=pt,w=sgW[tier],n=d.length,mn=Math.min,R=(rec,conf,pred)=>({rec,conf:Number(mn(conf,1).toFixed(2)),pred,pay,tier});
+ const ev=v=>v%2===0;let u,h,a,b;
+ switch(k){
+ case'par':if(n<th)return;u=d.slice(0,th);if(u.every(ev))return R('DIGITODD',.5+th/20+.2*w);if(u.every(v=>!ev(v)))return R('DIGITEVEN',.5+th/20+.2*w);return;
+ case'rng':{if(n<th)return;u=d.slice(0,th);const lo=u.every(v=>v<5),hi=u.every(v=>v>4);if(!lo&&!hi)return;const rec=lo?'DIGITOVER':'DIGITUNDER',p=lo?x.o:x.u;
+  return Object.assign(R(rec,.5+th/20+.2*w,p),{pay:(rec==='DIGITOVER'?sgRT.O:sgRT.U)[p]||pay})}
+ case'int':{if(n<th)return;u=d.slice(0,th);a=u.every((v,i)=>(i%2===0)===ev(v));b=u.every((v,i)=>(i%2===0)!==ev(v));if(!a&&!b)return;return R(a?'DIGITODD':'DIGITEVEN',.5+th/12+.2*w)}
+ case'fpar':{if(n<30)return;u=d.slice(0,mn(n,x.lb));const e=u.filter(ev).length,o=u.length-e;if(e/u.length*100>th)return R('DIGITODD',e/u.length+.2*w);if(o/u.length*100>th)return R('DIGITEVEN',o/u.length+.2*w);return}
+ case'same':{if(n<th)return;u=d.slice(0,th);if(!u.every(v=>v===u[0]))return;return R('DIGITDIFF',.5+.1*th+.2*w,u[0])}
+ case'rise':{if(n<th+1)return;u=d.slice(0,th+1);a=u.every((v,i)=>i===u.length-1||v>u[i+1]);b=u.every((v,i)=>i===u.length-1||v<u[i+1]);if(!a&&!b)return;return R(a?'DIGITEVEN':'DIGITODD',.5+th/8+.2*w)}
+ case'gap':{if(n<th)return;u=d.slice(0,th);let c=0,s=0;for(let i=0;i<u.length-1;i++){const g=Math.abs(u[i]-u[i+1]);s+=g;if(g>=x.g)c++}if(c<th-1)return;return R('DIGITEVEN',.5+(s/(u.length-1))/10+.2*w)}
+ case'rf':{if(n<30)return;u=d.slice(0,mn(n,x.lb));a=u.filter(v=>v<5).length/u.length*100;b=u.filter(v=>v>4).length/u.length*100;
+  if(a>th)return Object.assign(R('DIGITOVER',.5+(a-50)/100+.2*w,x.o),{pay});if(b>th)return Object.assign(R('DIGITUNDER',.5+(b-50)/100+.2*w,x.u),{pay});return}
+ case'rep':{if(n<x.lb)return;u=d.slice(0,x.lb);const c={};u.forEach(v=>c[v]=(c[v]||0)+1);let p=null,g=0;for(const[v,q]of Object.entries(c))if(q>=th&&q>g){p=+v;g=q}if(p===null)return;return R('DIGITDIFF',.5+g/x.lb*.3+.2*w,p)}
+ case'clu':{if(n<x.n)return;u=d.slice(0,x.n);const e=u.filter(ev).length,o=x.n-e;if(e>=th)return R('DIGITODD',.5+(e/x.n*100-50)/100+.2*w);if(o>=th)return R('DIGITEVEN',.5+(o/x.n*100-50)/100+.2*w);return}
+ case'osc':{if(n<th)return;u=d.slice(0,th);let m=0;for(let i=0;i<u.length-1;i++)if((u[i]>=5)!==(u[i+1]>=5))m++;if(m<th-1)return;const hi=u[0]>=5;return R(hi?'DIGITUNDER':'DIGITOVER',.5+m/th*.3+.2*w,hi?5:4)}}}
+function sgLabel(s){return{DIGITEVEN:'Par',DIGITODD:'Ímpar',DIGITOVER:'Acima '+s.barrier,DIGITUNDER:'Abaixo '+s.barrier,DIGITDIFF:'Diferente de '+s.barrier,CALL:'Sobe',PUT:'Desce'}[s.type]}
+function sgDigitSignals(sym,name){
+ const d=(sg.d[sym]||[]).slice(0,100);if(d.length<10)return[];const out=[];
+ sgPat.forEach(pt=>[3,4,5].forEach(ix=>{const[th,tier]=pt[ix],r=sgEval(d,pt,th,tier);if(r)out.push(r)}));
+ out.sort((a,b)=>b.conf*sgPI[sgGI[b.tier]]-a.conf*sgPI[sgGI[a.tier]]);
+ return out.slice(0,3).map(r=>({sym,name,type:r.rec,barrier:r.pred,conf:r.conf,acc:.75+.1*r.conf,payout:r.pay,tier:sgGI[r.tier],bought:false}))}
+function sgFilter(all){
+ const P=sgP[sg.prof],by={};
+ all.filter(s=>P.tiers.includes(s.tier)&&s.payout>=P.mp&&s.conf>=P.min).forEach(s=>(by[s.sym]=by[s.sym]||[]).push(s));
+ const ks=Object.keys(by);ks.forEach(k=>{by[k].sort((a,b)=>b.conf*b.acc*b.payout-a.conf*a.acc*a.payout);const seen={};by[k]=by[k].filter(s=>{const q=s.type+s.barrier;return seen[q]?false:(seen[q]=1)})});
+ const out=[];for(let i=0;out.length<P.n;i++){let any=false;for(const k of ks){if(by[k][i]){out.push(by[k][i]);any=true;if(out.length>=P.n)break}}if(!any)break}
+ return out}
+/* Ticks: heurística própria (o motor de indicadores do site não foi portado) */
+function sgTickSignals(sym,name){const p=sg.p[sym]||[];if(p.length<20)return[];const m=[];for(let i=1;i<p.length;i++)m.push(p[i]>p[i-1]?1:0);
+ const sc=f=>{const a=m.slice(-20).filter(f).length/20,b=m.slice(-6).filter(f).length/6;return Math.min(.97,Math.max(.3,.5+((.6*a+.4*b)-.5)*2.2))};
+ return[['CALL',1],['PUT',0]].map(([t,v])=>{const c=sc(x=>x===v);return{sym,name,type:t,barrier:null,conf:c,acc:.7,payout:1.85,tier:c>=.85?'green':c>=.72?'gold':c>=.6?'blue':'white',bought:false}})}
+
+/* ---------- ciclo de sinais, loss virtual e operações ---------- */
+function sgRound() {
+  sg.cycStop = false; sg.cycL = 0;
+  sgSub(); const all = [];
+  SYMBOLS.forEach(S => { if (sg.syms[S.symbol]) { if (sg.type !== 'TICK') all.push(...sgDigitSignals(S.symbol, S.name)); if (sg.type !== 'DIGIT') all.push(...sgTickSignals(S.symbol, S.name)); } });
+  sg.sigs = sgFilter(all).map(s => Object.assign(s, { label: sgLabel(s), id: ++sg.uid }));
+  sg.gen = Date.now();
+  setTimeout(() => { if (Date.now() - sg.gen >= 17900) sg.sigs = []; }, 18000);
+  if (sg.auto) sgNext();
+}
+function sgLoop() {
+  const now = Date.now(), key = Math.floor(now / 20000);
+  if (key !== sg.key) { sg.key = key; sgRound(); }
+}
+function sgVCheck() { if (sg.vOn && !sg.vReal && sg.vc >= sg.vN) { sg.vReal = true; sgToast('Loss virtual ' + sg.vc + '/' + sg.vN + ' · próxima entrada REAL liberada'); } }
+function sgVirt(s) {
+  s.bought = true; s.v = true; s.st = 'v';
+  const pp = sg.p[s.sym] || []; sg.vp.push({ sig: s, sym: s.sym, p0: pp.length ? pp[pp.length - 1] : null });
+  return true;
+}
+function sgVRes(sym, digit, price) {
+  if (!sg.vp.length) return;
+  const rest = []; let any = false;
+  sg.vp.forEach(v => {
+    if (v.sym !== sym) { rest.push(v); return; }
+    const s = v.sig, t = s.type, b = Number(s.barrier); let w;
+    if (t === 'DIGITEVEN') w = digit % 2 === 0; else if (t === 'DIGITODD') w = digit % 2 === 1;
+    else if (t === 'DIGITOVER') w = digit > b; else if (t === 'DIGITUNDER') w = digit < b; else if (t === 'DIGITDIFF') w = digit !== b;
+    else if (t === 'CALL') w = v.p0 != null && price > v.p0; else if (t === 'PUT') w = v.p0 != null && price < v.p0; else w = false;
+    s.st = w ? 'vwin' : 'vloss'; any = true; if (w) stz().vw++; else stz().vl++;
+    if (!sg.vReal) { if (w) sg.vc = 0; else { sg.vc++; sgVCheck(); } }
+  });
+  sg.vp = rest;
+  if (any && sg.auto) setTimeout(sgNext, 150);
+}
+function sgTick(sym, digit, price) {
+  if (!sg.syms[sym]) return;
+  (sg.d[sym] = sg.d[sym] || []).unshift(digit); if (sg.d[sym].length > 500) sg.d[sym].pop();
+  (sg.p[sym] = sg.p[sym] || []).push(price); if (sg.p[sym].length > 40) sg.p[sym].shift();
+  sgVRes(sym, digit, price);
+}
+function sgBuy(s) {
+  if (!s || s.bought) return false;
+  if (sg.vOn && !sg.vReal) return sgVirt(s);
+  if (mx.pending || rn.pending || pt.pending || ai.pending) { sgToast('Outra estratégia está operando; aguarde'); return false; }
+  if (!ws || ws.readyState !== 1 || !authorized) { sgToast('Sem conexão com a Deriv'); return false; }
+  if (sg.pl <= -sg.stop) { sg.auto = false; sgSave(); sgToast('Stop Loss atingido'); return false; }
+  if (sgPending) { s.bought = true; s.st = 'q'; sg.q.push(s); sgToast('Na fila: entra quando a operação atual terminar'); return true; }
+  return sgGo(s);
+}
+function sgGo(s) {
+  const stake = Math.max(.35, sgR(sg.stake)); s.bought = true;
+  if (stake > balance) { s.st = 'err'; sgToast('Saldo insuficiente'); return false; }
+  sgPending = true; owner = 'sg'; lastTrade = { stake, sym: s.sym, sig: s }; s.st = 'buy';
+  const req = { proposal: 1, amount: stake, basis: 'stake', contract_type: s.type, currency, duration: 1, duration_unit: 't', underlying_symbol: s.sym, passthrough: { sg: 1 } };
+  if (s.barrier != null) req.barrier = String(s.barrier);
+  try { ws.send(JSON.stringify(req)); } catch (e) { sgFail(s, 'Falha ao enviar a ordem'); return false; }
+  clearTimeout(sg.to); sg.to = setTimeout(() => { if (sgPending && lastTrade && lastTrade.sig === s) sgFail(s, 'Sem resposta da Deriv'); }, 25000);
+  return true;
+}
+function sgFail(s, msg) { sgPending = false; owner = null; clearTimeout(sg.to); if (s) s.st = 'err'; sgToast(msg); sgDrain(); }
+function sgDrain() { setTimeout(() => { if (sgPending) return; let s; while ((s = sg.q.shift())) { if (sg.sigs.includes(s)) { sgGo(s); return; } } if (sg.auto) sgNext(); }, 300); }
+function sgManual(id) { sgBuy(sg.sigs.find(x => x.id === id)); }
+function sgNext() {
+  if (sg.cycStop) return;
+  if (sg.vOn && !sg.vReal && sg.vp.length) return;
+  const s = sg.sigs.find(x => !x.bought); if (s && sg.auto && !sgPending) sgBuy(s);
+}
+function sgOnResult(won, profit, c) {
+  sgPending = false; owner = null; clearTimeout(sg.to); profit = Number(profit) || 0; sg.pl = sgR(sg.pl + profit);
+  const L = lastTrade || {}, s = L.sig;
+  const paid = (c && Number(c.buy_price) > 0) ? Number(c.buy_price) : L.stake || sg.stake;
+  if (s) { s.st = won ? 'win' : 'loss'; s.res = profit; }
+  sg.h.unshift({ t: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: process.env.TZ_PAINEL || 'America/Sao_Paulo' }), n: s ? s.name + ' · ' + s.label : (L.sym || ''), w: won, p: profit, k: paid });
+  sg.h = sg.h.slice(0, 30);
+  let capped = false;
+  if (won) { stz().rw++; sg.mL = 0; sg.stake = sg.base; sg.vc = 0; sg.vReal = false; sg.cycStop = true; }
+  else {
+    stz().rl++; if (sg.autoMul) sg.stake = sgR(paid * sg.mart); sg.cycL++; if (sg.gOn && sg.cycL > sg.gN) sg.cycStop = true;
+    sg.mL++; if (sg.mOn && sg.mL >= sg.mN) { sg.stake = sg.base; sg.mL = 0; capped = true; }   // limite de martingale: volta à entrada inicial
+  }
+  sgToast((won ? 'WIN +' : 'LOSS ') + profit.toFixed(2) + (capped ? ' · limite de martingale: entrada volta ao valor inicial' : ''));
+  if (sg.pl <= -sg.stop) { sg.auto = false; sgToast('Stop Loss atingido · Auto-Trade desligado'); }
+  sgSave(); sgDrain();
+}
+
+/* ---------- ações vindas do painel ---------- */
+function sgIn(k, v) {
+  v = parseFloat(String(v).replace(',', '.')); if (!isFinite(v)) return;
+  sg[k] = k === 'base' ? Math.max(.35, sgR(v)) : k === 'mart' ? Math.max(1, sgR(v)) : k === 'vN' ? Math.max(1, Math.min(10, Math.round(v))) : k === 'gN' ? Math.max(0, Math.min(10, Math.round(v))) : k === 'mN' ? Math.max(1, Math.min(15, Math.round(v))) : Math.max(1, v);
+  if (k === 'base') sg.stake = sg.base; if (k === 'vN') sgVCheck(); sgSave();
+}
+const NUM_KEYS = { base: 1, mart: 1, stop: 1, vN: 1, gN: 1, mN: 1 }, TOG_KEYS = { autoMul: 1, auto: 1, vOn: 1, gOn: 1, mOn: 1 };
+function doAction(b) {
+  switch (b.a) {
+    case 'set':
+      if (b.k === 'type' && ['DIGIT', 'TICK', 'BOTH'].includes(b.v)) { sg.type = b.v; sg.sigs = []; sgSave(); }
+      else if (b.k === 'prof' && sgP[b.v]) { sg.prof = b.v; sg.sigs = []; sgSave(); }
+      break;
+    case 'tog':
+      if (!TOG_KEYS[b.k]) break;
+      sg[b.k] = !sg[b.k]; if (b.k === 'vOn') { sg.vc = 0; sg.vReal = false; } sgSave();
+      if (b.k === 'auto' && sg.auto) stopOthers('sg');
+      if (b.k === 'auto' && sg.auto) { if (sg.pl <= -sg.stop) { sg.auto = false; sgToast('Stop Loss atingido · limpe a sessão para religar'); } else sgNext(); }
+      break;
+    case 'in': if (NUM_KEYS[b.k]) sgIn(b.k, b.v); break;
+    case 'step': if (NUM_KEYS[b.k] && isFinite(Number(b.d))) sgIn(b.k, (b.k === 'base' ? sg.base : sg[b.k]) + Number(b.d)); break;
+    case 'reset': sg.stake = sg.base; sg.mL = 0; sg.vc = 0; sg.vReal = false; sgSave(); break;
+    case 'mul': sg.stake = sgR(sg.stake * sg.mart); sgSave(); break;
+    case 'zero': sg.pl = 0; sg.h = []; sgSave(); sgToast('Sessão limpa: lucro e operações zerados'); break;
+    case 'sym': if (SYMBOLS.some(s => s.symbol === b.s)) { sg.syms[b.s] = !sg.syms[b.s]; sgSave(); sgSub(); } break;
+    case 'all': { const all = SYMBOLS.every(s => sg.syms[s.symbol]); SYMBOLS.forEach(s => sg.syms[s.symbol] = !all); sgSave(); sgSub(); break; }
+    case 'manual': sgManual(Number(b.id)); break;
+    case 'mx': mxAction(b); break;
+    case 'rn': rnAction(b); break;
+    case 'pt': ptAction(b); break;
+    case 'ai': aiAction(b); break;
+    case 'sniper':
+      if (b.m === 'toggle') { sniper.enabled = !sniper.enabled; if (!sniper.enabled && sniper.tradeEnabled) { sniper.tradeEnabled=false; sniper.halt='Coleta pausada.'; } if (sniper.enabled) { sniper.startedAt = Date.now(); sgSub(); } sniper.lastSave = 0; sniperPersist(); }
+      else if (b.m === 'trade') { if (b.v === true && sniper.enabled && accType === 'demo' && authorized && !anyPending()) { stopOthers('sniper'); sniper.tradeEnabled=true; sniper.halt=''; sniper.fails=0; sniper.lastOp=Date.now()-20000; sniper.hourStart=Date.now(); sniper.hourCount=0; sniperLog('start','Entradas automáticas DEMO ativadas · stake fixa $'+SNIPER_STAKE+' · sem gale.'); } else if (b.v === false) { sniper.tradeEnabled=false; sniper.halt='Entradas pausadas pelo usuário.'; sniperLog('stop',sniper.halt); } }
+      else if (b.m === 'reset' && b.ok === true && !sniper.pending) { sniper.stats = {}; sniper.startedAt = Date.now(); sniper.lastSave = 0; sniperPersist(); }
+      break;
+    case 'zeroStats': sgStats[accType] = { rw: 0, rl: 0, vw: 0, vl: 0 }; sgSave(); sgToast('Contador de acertos zerado'); break;
+    case 'acct': {
+      if (b.v !== 'demo' && b.v !== 'real') break;
+      if (b.v === accType) break;
+      if (b.v === 'real' && b.ok !== true) break;                       // real exige confirmação explícita do painel
+      if (anyPending()) { sgToast('Aguarde a operação atual terminar para trocar de conta'); break; }
+      accType = b.v; sg.auto = false; mx.auto = false; mx.stage = 0; mx.cum = 0; mx.lossSyms = []; mx.halt = ''; rnReset(); ptReset(); aiReset(); sg.mL = 0; sg.stake = sg.base; sg.pl = 0; sg.vc = 0; sg.vReal = false; sg.cycStop = false; sg.cycL = 0;
+      sg.sigs = []; sg.q = []; sg.vp = []; sg.d = {}; sg.p = {};
+      acct = null; authorized = false; balance = 0; connErr = ''; reconnectTries = 0;
+      sgSave(); sgToast('Trocando para a conta ' + accType.toUpperCase() + ' · Auto-Trade desligado'); connect(); break;
+    }
+  }
+}
+function snapshot() {
+  const now = Date.now(), cfg = {}; Object.keys(sgDef).forEach(k => cfg[k] = sg[k]);
+  return {
+    now, cfg, remain: 20 - Math.floor((now % 20000) / 1000), pl: sg.pl, h: sg.h, symbols: SYMBOLS,
+    mx: mxView(), rn: rnView(), pt: ptView(), ai: aiView(), sniper: sniperView(), stats: stz(), mL: sg.mL, vc: sg.vc, vReal: sg.vReal, cycStop: sg.cycStop, cycL: sg.cycL, pending: sgPending,
+    msg: sg.msg, sigs: sg.sigs.map(s => ({ id: s.id, name: s.name, label: s.label, payout: s.payout, tier: s.tier, st: s.st || '', res: s.res, bought: !!s.bought, v: !!s.v })),
+    conn: { ok: authorized, err: connErr, balance, currency, acc: acct ? { type: acct.account_type, id: acct.account_id } : null, want: accType }
+  };
+}
+
+/* ---------- MATRIX · Over 1 de alta chance + gale em OUTRA volatilidade (estratégia própria) ----------
+   Entrada: DIGITOVER 1 (ganha em ~80% dos ticks, paga pouco). Gale: DIGITOVER 3, stake calculada p/ recuperar tudo + o lucro da entrada.
+   Sinal: o robô vigia várias volatilidades ao mesmo tempo e só entra quando o mercado está "limpo" (poucos dígitos perigosos
+   recentemente). Uma operação por vez. Após um loss, o gale só sai em sinal de outra volatilidade. */
+const MX_PROF = {
+  cons: { name: 'Conservador', f60: .70, f15: .40, safe: 2, cool: 10000 },
+  bal: { name: 'Equilibrado', f60: .85, f15: .60, safe: 1, cool: 6000 },
+  fast: { name: 'Rápido', f60: 1.0, f15: .80, safe: 1, cool: 3000 },
+};
+const MX_RATE = { 1: sgRT.O[1], 2: sgRT.O[2], 3: sgRT.O[3] };
+const mxSaved = saved.mx || {};
+const mx = {
+  cfg: Object.assign({ prof: 'cons', stake: .35, gales: 1, tp: 3, sl: 15, pauseOn: false, pauseMin: 3, pauseFrom: 2, crit: 'seq', seqN: 40, seqLoss: 0, galeB: 3, syms: {} }, mxSaved.cfg || {}),
+  pl: Number(mxSaved.pl) || 0, st: Object.assign({ sw: 0, sl: 0, ow: 0, ol: 0 }, mxSaved.st || {}),
+  log: Array.isArray(mxSaved.log) ? mxSaved.log.slice(0, 60) : [], seq: Number(mxSaved.seq) || 0,
+  auto: false, pending: false, stage: 0, cum: 0, target: 0, lossSyms: [], cur: null, lastOp: 0, halt: '', to: null, pauseUntil: 0,
+  d: {}, ts: {}, bad: {}, rates: {}, ev: [], evId: 0,
+};
+if (!Object.values(mx.cfg.syms).some(Boolean)) SYMBOLS.forEach(s => mx.cfg.syms[s.symbol] = true);
+const mxRate = b => mx.rates[b] || MX_RATE[b];
+const mxGaleStake = (cum, target) => Math.max(.35, Math.ceil(((cum + target) / (mxRate(mx.cfg.galeB) - 1)) * 100 - 1e-9) / 100);
+function mxPlan(stake0, gales) {
+  const target = stake0 * (mxRate(1) - 1); let cum = stake0; const stakes = [stake0];
+  for (let k = 1; k <= gales; k++) { const s = mxGaleStake(cum, target); stakes.push(s); cum = sgR(cum + s); }
+  return { stakes, total: sgR(cum), target: sgR(target) };
+}
+function mxEv(type, text, extra) {
+  mx.ev.push(Object.assign({ id: ++mx.evId, type, text, ts: Date.now() }, extra || {})); if (mx.ev.length > 12) mx.ev.shift();
+  log('[matrix]', type, text);
+}
+function mxHalt(reason) { mx.auto = false; mx.halt = reason; mxEv('stop', reason); sgSave(); }
+function mxTick(sym, digit) {
+  if (!mx.cfg.syms[sym]) return;
+  const a = mx.d[sym] || (mx.d[sym] = []); a.push(digit); if (a.length > 300) a.shift(); mx.ts[sym] = Date.now();
+  if (mx.auto) mxScan();
+}
+/* "Sequências ganhas": simula, nos dígitos recentes do mercado, a estratégia (entrada Over 1 + até G gales) e conta
+   quantas sequências teriam sido ganhas nas últimas N. É o mesmo tipo de contador do "40/40 sequências ganhas até X gales". */
+function mxSeq(sym) {
+  const d = mx.d[sym] || [], G = mx.cfg.gales, bg = mx.cfg.galeB, res = []; let i = 0;
+  while (i < d.length) {
+    if (d[i] > 1) { res.push(1); i++; continue; }
+    let won = false, j = 1, incomplete = false;
+    for (; j <= G; j++) { if (i + j >= d.length) { incomplete = true; break; } if (d[i + j] > bg) { won = true; break; } }
+    if (incomplete) break;                                   // sequência ainda em andamento no fim da janela: ignora
+    res.push(won ? 1 : 0); i += won ? j + 1 : G + 1;
+  }
+  const last = res.slice(-mx.cfg.seqN), w = last.reduce((a, x) => a + x, 0);
+  return { n: last.length, w, lost: last.length - w };
+}
+/* avalia um mercado para o contrato Over b: critério de dígitos recentes e/ou de sequências ganhas */
+function mxEval(sym, b) {
+  const d = mx.d[sym] || []; if (d.length < 60) return null;
+  const P = MX_PROF[mx.cfg.prof], dang = x => x <= b, p = (b + 1) / 10;
+  const c60 = d.slice(-60).filter(dang).length, c15 = d.slice(-15).filter(dang).length;
+  const lim60 = Math.floor(p * 60 * P.f60 + 1e-9), lim15 = Math.floor(p * 15 * P.f15 + 1e-9);
+  const safeLast = d.slice(-P.safe).every(x => !dang(x));
+  const digOk = c60 <= lim60 && c15 <= lim15 && safeLast;
+  const sq = mxSeq(sym), seqOk = !!(sq && sq.n >= mx.cfg.seqN && sq.lost <= mx.cfg.seqLoss);
+  const crit = mx.cfg.crit, ready = crit === 'dig' ? digOk : crit === 'seq' ? seqOk : (digOk && seqOk);
+  return { c60, c15, lim60, lim15, ready, sw: sq.w, sn: sq.n, score: c60 / (p * 60) + c15 / (p * 15) };
+}
+function mxScan() {
+  if (!mx.auto || mx.pending || rn.pending || pt.pending || ai.pending || sgPending || !authorized || !ws || ws.readyState !== 1 || mx.halt) return;
+  const P = MX_PROF[mx.cfg.prof], now = Date.now();
+  if (now < mx.pauseUntil) return;                                     // pausa depois de recuperar um gale
+  if (now - mx.lastOp < (mx.stage > 0 ? 2000 : P.cool)) return;
+  const b = mx.stage > 0 ? mx.cfg.galeB : 1;
+  const en = SYMBOLS.filter(s => mx.cfg.syms[s.symbol]);
+  if (mx.stage > 0 && en.length && en.every(s => mx.lossSyms.includes(s.symbol))) mx.lossSyms = [];   // só 1 mercado marcado (ou todos já perderam): libera
+  let best = null;
+  en.forEach(s => {
+    if ((mx.bad[s.symbol] || 0) > now || now - (mx.ts[s.symbol] || 0) > 4000) return;
+    if (mx.stage > 0 && mx.lossSyms.includes(s.symbol)) return;                                        // gale nunca na volatilidade que perdeu
+    const e = mxEval(s.symbol, b); if (e && e.ready && (!best || e.score < best.score)) best = { s, score: e.score };
+  });
+  if (best) mxEnter(best.s, b);
+}
+function mxEnter(S, b) {
+  const st = mx.stage;
+  const stake = st === 0 ? sgR(Math.max(.35, mx.cfg.stake)) : mxGaleStake(mx.cum, mx.target);
+  if (stake > balance) return mxHalt('Saldo insuficiente');
+  if (mx.cfg.sl > 0 && mx.pl - stake < -mx.cfg.sl) return mxHalt(st === 0 ? 'Stop Loss: sem margem para nova entrada' : 'Stop Loss: o próximo gale passaria do limite');
+  if (st === 0) { mx.target = sgR(stake * (mxRate(1) - 1)); mx.cum = 0; mx.seq++; }
+  mx.pending = true; owner = 'mx'; mx.lastOp = Date.now();
+  mx.cur = { sym: S.symbol, name: S.name, stake, stage: st, barrier: b, seq: mx.seq };
+  mxEv(st === 0 ? 'signal' : 'gale', (st === 0 ? 'SINAL' : 'GALE ' + st) + ' · ' + S.name + ' · Over ' + b, { name: S.name, barrier: b, stake, stage: st });
+  const req = { proposal: 1, amount: stake, basis: 'stake', contract_type: 'DIGITOVER', currency, duration: 1, duration_unit: 't', underlying_symbol: S.symbol, barrier: String(b), passthrough: { mx: 1 } };
+  try { ws.send(JSON.stringify(req)); } catch (e) { mxFail('Falha ao enviar a ordem', false); return; }
+  clearTimeout(mx.to); mx.to = setTimeout(() => { if (mx.pending) mxFail('Sem resposta da Deriv', true); }, 25000);
+}
+function mxFail(msg, hard) {
+  clearTimeout(mx.to); const c = mx.cur; mx.pending = false; owner = null; mx.cur = null; mx.lastOp = Date.now();
+  if (c) { mx.bad[c.sym] = Date.now() + 30000; if (c.stage === 0) mx.seq--; }
+  if (hard) mxHalt(msg + ' · confira o saldo na Deriv'); else mxEv('info', msg + ' · tentando outra volatilidade');
+}
+function mxLearn(m) {
+  const pr = Number(m.proposal.payout), ask = Number(m.proposal.ask_price), b = Number(m.echo_req && m.echo_req.barrier);
+  if (pr > 0 && ask > 0 && (b === 1 || b === 2 || b === 3)) { const r = pr / ask; if (r > 1.01 && r < 3) mx.rates[b] = r; }
+}
+/* pausa: se a sequência teve >= pauseFrom perdas seguidas (mesmo que depois recupere), espera pauseMin minutos antes da próxima entrada real */
+function mxPauseCheck(losses, why) {
+  if (!mx.cfg.pauseOn || losses < mx.cfg.pauseFrom) return;
+  mx.pauseUntil = Date.now() + mx.cfg.pauseMin * 60000;
+  mxEv('pause', why + ' · pausa de ' + mx.cfg.pauseMin + ' min antes da próxima entrada', { min: mx.cfg.pauseMin, losses });
+}
+function mxOnResult(won, profit, cc) {
+  clearTimeout(mx.to); const cur = mx.cur || {}; mx.pending = false; owner = null; mx.lastOp = Date.now(); profit = Number(profit) || 0;
+  const paid = (cc && Number(cc.buy_price) > 0) ? Number(cc.buy_price) : (cur.stake || 0);
+  mx.pl = sgR(mx.pl + profit); mx.st[won ? 'ow' : 'ol']++;
+  mx.log.unshift({ n: cur.seq, t: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: process.env.TZ_PAINEL || 'America/Sao_Paulo' }), name: cur.name, k: cur.stage, stake: paid, p: profit });
+  mx.log = mx.log.slice(0, 60);
+  if (won) {
+    mx.st.sw++; mxEv('win', 'GANHOU', { amt: profit, name: cur.name, stage: cur.stage });
+    mx.stage = 0; mx.cum = 0; mx.lossSyms = [];
+    mxPauseCheck(cur.stage, 'Perdeu ' + cur.stage + 'x e recuperou');
+  } else {
+    mx.cum = sgR(mx.cum + paid); if (cur.sym && !mx.lossSyms.includes(cur.sym)) mx.lossSyms.push(cur.sym);
+    if (cur.stage >= mx.cfg.gales) { mx.st.sl++; mxEv('loss', 'PERDEU a sequência', { amt: -paid, final: true }); mx.stage = 0; mx.cum = 0; mx.lossSyms = []; mxPauseCheck(cur.stage + 1, 'Perdeu ' + (cur.stage + 1) + 'x seguidas'); }
+    else { mx.stage++; mxEv('loss', 'PERDEU em ' + cur.name + ' · gale ' + mx.stage + ' no próximo sinal (outra volatilidade)', { amt: -paid }); }
+  }
+  mx.cur = null;
+  if (mx.cfg.tp > 0 && mx.pl >= mx.cfg.tp) mxHalt('Take profit atingido');
+  else if (mx.cfg.sl > 0 && mx.pl <= -mx.cfg.sl) mxHalt('Stop Loss atingido');
+  sgSave();
+}
+function mxScanView() {
+  const b = mx.stage > 0 ? mx.cfg.galeB : 1;
+  return SYMBOLS.map(s => {
+    const en = !!mx.cfg.syms[s.symbol], e = en ? mxEval(s.symbol, b) : null;
+    return { symbol: s.symbol, name: s.name, en, c60: e ? e.c60 : null, c15: e ? e.c15 : null, lim60: e ? e.lim60 : null, ready: !!(e && e.ready), sw: e ? e.sw : null, sn: e ? e.sn : null, blocked: mx.stage > 0 && mx.lossSyms.includes(s.symbol), n: (mx.d[s.symbol] || []).length };
+  });
+}
+function mxView() {
+  return {
+    cfg: mx.cfg, auto: mx.auto, pending: mx.pending, stage: mx.stage, cum: mx.cum, pl: mx.pl, st: mx.st, log: mx.log.slice(0, 40), ev: mx.ev.slice(-6),
+    halt: mx.halt, pauseLeft: Math.max(0, Math.ceil((mx.pauseUntil - Date.now()) / 1000)), cur: mx.cur ? { name: mx.cur.name, stake: mx.cur.stake, stage: mx.cur.stage, barrier: mx.cur.barrier } : null,
+    scan: mxScanView(), plan: mxPlan(mx.cfg.stake, mx.cfg.gales), nextStake: mx.stage > 0 ? mxGaleStake(mx.cum, mx.target) : mx.cfg.stake,
+    profs: Object.keys(MX_PROF).map(k => ({ k, name: MX_PROF[k].name })), r1: mxRate(1), rg: mxRate(mx.cfg.galeB), bal: balance,
+  };
+}
+function mxAction(b) {
+  const c = mx.cfg, num = x => parseFloat(String(x).replace(',', '.'));
+  switch (b.m) {
+    case 'auto':
+      if (mx.auto) { mx.auto = false; mxEv('info', 'Matrix parado'); break; }
+      if (!authorized) { mxEv('info', 'Sem conexão com a Deriv'); break; }
+      if (anyPending()) { mxEv('info', 'Aguarde a operação atual terminar'); break; }
+      stopOthers('mx');
+      mx.halt = ''; mx.stage = 0; mx.cum = 0; mx.lossSyms = []; mx.bad = {}; mx.pauseUntil = 0; mx.auto = true; mx.lastOp = 0;
+      mxEv('info', 'Matrix ligado · analisando o mercado'); sgSub(); mxScan(); break;
+    case 'stake': { const v = num(b.v); if (isFinite(v)) c.stake = Math.min(100, Math.max(.35, sgR(v))); break; }
+    case 'gales': { const v = Math.round(num(b.v)); if (isFinite(v)) c.gales = Math.min(7, Math.max(0, v)); break; }
+    case 'tp': { const v = num(b.v); if (isFinite(v)) c.tp = Math.min(10000, Math.max(0, sgR(v))); break; }
+    case 'sl': { const v = num(b.v); if (isFinite(v)) c.sl = Math.min(10000, Math.max(1, sgR(v))); break; }
+    case 'prof': if (MX_PROF[b.v]) c.prof = b.v; break;
+    case 'crit': if (['dig', 'seq', 'both'].includes(b.v)) c.crit = b.v; break;
+    case 'seqN': { const v = Math.round(num(b.v)); if (isFinite(v)) c.seqN = Math.min(150, Math.max(10, v)); break; }
+    case 'seqLoss': { const v = Math.round(num(b.v)); if (isFinite(v)) c.seqLoss = Math.min(10, Math.max(0, v)); break; }
+    case 'galeB': { const v = Math.round(num(b.v)); if (v >= 1 && v <= 3) c.galeB = v; break; }
+    case 'pauseOn': c.pauseOn = !c.pauseOn; if (!c.pauseOn) mx.pauseUntil = 0; break;
+    case 'pauseMin': { const v = Math.round(num(b.v)); if (isFinite(v)) c.pauseMin = Math.min(60, Math.max(1, v)); break; }
+    case 'pauseFrom': { const v = Math.round(num(b.v)); if (isFinite(v)) c.pauseFrom = Math.min(7, Math.max(1, v)); break; }
+    case 'sym': if (SYMBOLS.some(s => s.symbol === b.s)) { c.syms[b.s] = !c.syms[b.s]; sgSub(); } break;
+    case 'all': { const all = SYMBOLS.every(s => c.syms[s.symbol]); SYMBOLS.forEach(s => c.syms[s.symbol] = !all); sgSub(); break; }
+    case 'new':
+      if (mx.pending) { mxEv('info', 'Aguarde a operação atual terminar'); break; }
+      mx.pl = 0; mx.st = { sw: 0, sl: 0, ow: 0, ol: 0 }; mx.log = []; mx.seq = 0; mx.stage = 0; mx.cum = 0; mx.lossSyms = []; mx.halt = ''; mx.pauseUntil = 0;
+      mxEv('info', 'Nova sessão'); break;
+  }
+  sgSave();
+}
+
+/* ---------- RAINHA DOS DÍGITOS e PREFERIDO DOS TRADERS · duas estratégias independentes ----------
+   Regras comuns: uma operação por vez no total (owner), anti-deadlock (erro/payout fora da faixa → pending=false, owner=null,
+   clearTimeout e cooldown de 15 s no ativo) e persistência em data/state.json (cfg, pl, st, seq, log).
+   RAINHA: DIGITOVER 7 / DIGITUNDER 2 (1 tick, ~390%), scanner multi-volatilidade, Z-Score binomial (100 e 20 ticks) + streak,
+           loss virtual (vN) e gale matemático em OUTRA volatilidade.
+   PREFERIDO: CALL/PUT 5 ticks com barreira deslocada (mult × Δ médio), EMA 9/21/50 + RSI + rompimento de 15 ticks,
+              só compra com retorno entre 1.90 e 4.50, mão fixa ou 1 gale, pausa após 3 sequências perdidas. */
+const nowT = () => new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: process.env.TZ_PAINEL || 'America/Sao_Paulo' });
+const anyPending = () => sgPending || mx.pending || rn.pending || pt.pending || ai.pending || sniper.pending;
+const engSave = b => ({ cfg: b.cfg, pl: b.pl, st: b.st, log: b.log, seq: b.seq, ...(b.eval ? { eval: b.eval } : {}) });
+const engGale = (cum, target, rate) => Math.max(.35, Math.ceil(((cum + target) / (rate - 1)) * 100 - 1e-9) / 100);
+function engMk(key, defCfg, defSyms) {
+  const sv = saved[key] || {}, b = {
+    key, cfg: Object.assign({}, defCfg, sv.cfg || {}), pl: Number(sv.pl) || 0, st: Object.assign({ w: 0, l: 0, sw: 0, sl: 0, vw: 0, vl: 0 }, sv.st || {}),
+    log: Array.isArray(sv.log) ? sv.log.slice(0, 60) : [], seq: Number(sv.seq) || 0,
+    auto: false, pending: false, stage: 0, cum: 0, target: 0, lossSyms: [], cur: null, lastOp: 0, halt: '', to: null, fails: 0, bad: {}, ts: {}, ev: [], evId: 0,
+  };
+  b.cfg.syms = Object.assign({}, b.cfg.syms); if (!Object.values(b.cfg.syms).some(Boolean)) defSyms.forEach(s => b.cfg.syms[s] = true);
+  return b;
+}
+function engEv(b, tag, type, text, extra) {
+  b.ev.push(Object.assign({ id: ++b.evId, type, text, ts: Date.now() }, extra || {})); if (b.ev.length > 12) b.ev.shift();
+  log('[' + tag + ']', type, text);
+}
+function engHalt(b, tag, reason) { b.auto = false; b.halt = reason; engEv(b, tag, 'stop', reason); sgSave(); }
+/* Bloqueio mútuo: ao ligar uma estratégia, desliga o automático das outras */
+function stopOthers(me) {
+  if (me !== 'sniper' && sniper.tradeEnabled) { sniper.tradeEnabled=false; sniper.halt='Desligado porque outro módulo foi ativado.'; sniperLog('stop',sniper.halt); }
+  if (me !== 'sg' && sg.auto) { sg.auto = false; sgToast('Auto-Trade dos Sinais desligado'); }
+  if (me !== 'mx' && mx.auto) { mx.auto = false; mxEv('info', 'Matrix desligado'); }
+  if (me !== 'rn' && rn.auto) { rn.auto = false; rnEv('info', 'Rainha dos Dígitos desligada'); }
+  if (me !== 'pt' && pt.auto) { pt.auto = false; ptEv('info', 'Caçador de Probabilidade desligado'); }
+  if (me !== 'ai' && ai.auto) { ai.auto = false; ai.thinking = false; aiEv('info', 'IA operadora desligada'); }
+  if (me === 'sniper') { sg.auto=false; mx.auto=false; rn.auto=false; pt.auto=false; ai.auto=false; ai.thinking=false; }
+  sgSave();
+}
+const engNum = x => parseFloat(String(x).replace(',', '.'));
+
+/* =====================  RAINHA DOS DÍGITOS  ===================== */
+const RN_RIG = {
+  surg: { name: 'Cirúrgico', w100: 71, w20: 70, minLoss: 2 },
+  bal: { name: 'Equilibrado', w100: 68, w20: 65, minLoss: 1 },
+  agr: { name: 'Agressivo', w100: 65, w20: 60, minLoss: 1 },
+};
+const RN_SD = {
+  O: { type: 'DIGITOVER', bar: '2', lbl: 'Over 2', zone: '3 a 9', win: d => d > 2 },
+  U: { type: 'DIGITUNDER', bar: '7', lbl: 'Under 7', zone: '0 a 6', win: d => d < 7 },
+};
+const rn = Object.assign(engMk('rn', { stake: .35, vN: 1, gales: 3, rig: 'bal', tp: 3, sl: 15, syms: {} }, SYMBOLS.map(s => s.symbol)), { vc: 0, vReal: false, vp: [], d: {}, rates: {} });
+if (!rn.cfg.v2) { if (rn.cfg.gales > 4) rn.cfg.gales = 3; if (rn.cfg.vN > 2) rn.cfg.vN = 1; rn.cfg.v2 = true; }   // migra state.json da versão Over 7 / Under 2
+const rnEv = (t, x, e) => engEv(rn, 'rainha', t, x, e), rnHalt = r => engHalt(rn, 'rainha', r);
+const rnRate = t => rn.rates[t] || 1.40;
+const rnReal = () => rn.cfg.vN === 0 || rn.vReal || rn.stage > 0;
+function rnReset() { rn.auto = false; rn.pending = false; owner = owner === 'rn' ? null : owner; clearTimeout(rn.to); rn.cur = null; rn.stage = 0; rn.cum = 0; rn.target = 0; rn.lossSyms = []; rn.vc = 0; rn.vReal = false; rn.vp = []; rn.d = {}; rn.ts = {}; rn.bad = {}; rn.fails = 0; rn.halt = ''; rn.pl = 0; }
+function rnPlan(stake0, gales) {
+  const r = rnRate('DIGITOVER'), target = stake0 * (r - 1); let cum = stake0; const stakes = [stake0];
+  for (let k = 1; k <= gales; k++) { const s = engGale(cum, target, r); stakes.push(s); cum = sgR(cum + s); }
+  return { stakes, total: sgR(cum), target: sgR(target) };
+}
+const rnZ = (k, n, p) => (k - n * p) / Math.sqrt(n * p * (1 - p));
+/* d: dígitos em ordem cronológica (mais antigo → mais recente). Zona vencedora = 20% dos dígitos (p = 0.2) */
+function rnEval(sym) {
+  const d = rn.d[sym] || []; if (d.length < 100) return null;
+  const R = RN_RIG[rn.cfg.rig] || RN_RIG.bal, w100 = d.slice(-100), w20 = d.slice(-20); let best = null;
+  ['O', 'U'].forEach(k => {
+    const S = RN_SD[k], z100 = w100.filter(S.win).length, z20 = Math.round(w20.filter(S.win).length / w20.length * 100);   // taxa de acerto da zona (%)
+    let streak = 0; for (let i = d.length - 1; i >= 0 && !S.win(d[i]); i--) streak++;                                   // dígitos perdedores seguidos que acabaram de sair
+    const e = { side: k, z100, z20, streak, score: z100 + z20 + Math.min(streak, 3), ready: z100 >= R.w100 && z20 >= R.w20 && streak >= R.minLoss };
+    const c = x => Math.max(0, Math.min(1, x)); e.pg = Math.round((c(z100 / R.w100) + c(z20 / R.w20) + c(streak / R.minLoss)) / 3 * 100);
+    if (!best || (e.ready && !best.ready) || (e.ready === best.ready && e.score > best.score)) best = e;
+  });
+  return best;
+}
+function rnTick(sym, digit) {
+  if (!rn.cfg.syms[sym]) return;
+  if (rn.vp.length) {                                   // resolve entradas virtuais no tick seguinte daquela volatilidade
+    const rest = [];
+    rn.vp.forEach(v => {
+      if (v.sym !== sym) { rest.push(v); return; }
+      if (rn.vReal) return;
+      const w = RN_SD[v.side].win(digit); rn.st[w ? 'vw' : 'vl']++;
+      if (w) rn.vc = 0;
+      else { rn.vc++; if (rn.vc >= rn.cfg.vN) { rn.vReal = true; rnEv('info', 'Loss virtual ' + rn.vc + '/' + rn.cfg.vN + ' · próxima entrada REAL liberada'); } }
+    });
+    rn.vp = rest;
+  }
+  const a = rn.d[sym] || (rn.d[sym] = []); a.push(digit); if (a.length > 120) a.shift(); rn.ts[sym] = Date.now();
+  if (rn.auto) rnScan();
+}
+function rnScan() {
+  if (!rn.auto || rn.halt || rn.pending || sgPending || mx.pending || pt.pending || ai.pending || !authorized || !ws || ws.readyState !== 1) return;
+  const now = Date.now(), real = rnReal();
+  if (real && now - rn.lastOp < (rn.stage > 0 ? 1500 : 3000)) return;
+  if (!real && rn.vp.length) return;                    // uma simulação por vez
+  const en = SYMBOLS.filter(s => rn.cfg.syms[s.symbol]);
+  if (rn.stage > 0 && en.length && en.every(s => rn.lossSyms.includes(s.symbol))) rn.lossSyms = [];   // todas já perderam: libera
+  let best = null;
+  en.forEach(s => {
+    const y = s.symbol; if ((rn.bad[y] || 0) > now || now - (rn.ts[y] || 0) > 4000) return;
+    if (rn.stage > 0 && rn.lossSyms.includes(y)) return;                       // gale nunca na volatilidade que perdeu
+    const e = rnEval(y); if (e && e.ready && (!best || e.score > best.e.score)) best = { s, e };
+  });
+  if (!best) return;
+  if (!real) { rn.vp.push({ sym: best.s.symbol, side: best.e.side }); return; }
+  rnEnter(best.s, best.e);
+}
+function rnEnter(S, e) {
+  const st = rn.stage, sd = RN_SD[e.side], rate = rnRate(sd.type);
+  const stake = st === 0 ? sgR(Math.max(.35, rn.cfg.stake)) : engGale(rn.cum, rn.target, rate);
+  if (stake > balance) return rnHalt('Saldo insuficiente ($' + stake.toFixed(2) + ')');
+  if (rn.cfg.sl > 0 && rn.pl - stake < -rn.cfg.sl) return rnHalt(st === 0 ? 'Stop Loss: sem margem para nova entrada' : 'Stop Loss: o próximo gale passaria do limite');
+  if (st === 0) { rn.target = sgR(stake * (rate - 1)); rn.cum = 0; rn.seq++; }
+  rn.pending = true; owner = 'rn'; rn.lastOp = Date.now();
+  rn.cur = { sym: S.symbol, name: S.name, stake, stage: st, side: e.side, lbl: sd.lbl, seq: rn.seq, bought: false };
+  rnEv(st === 0 ? 'signal' : 'gale', (st === 0 ? 'ENTRADA' : 'GALE ' + st) + ' · ' + S.name + ' · ' + sd.lbl, { name: S.name, lbl: sd.lbl, stake, stage: st });
+  const req = { proposal: 1, amount: stake, basis: 'stake', contract_type: sd.type, currency, duration: 1, duration_unit: 't', underlying_symbol: S.symbol, barrier: sd.bar, passthrough: { rn: 1 } };
+  try { ws.send(JSON.stringify(req)); } catch (x) { rnFail('Falha ao enviar a ordem', false); return; }
+  clearTimeout(rn.to); rn.to = setTimeout(() => { if (rn.pending) rnFail('Sem resposta da Deriv', false); }, 25000);
+}
+/* trava anti-deadlock: sempre libera pending/owner/timeout e põe o ativo em cooldown de 15 s */
+function rnFail(msg, hard) {
+  clearTimeout(rn.to); const c = rn.cur, bought = !!(c && c.bought);
+  rn.pending = false; owner = null; rn.cur = null; rn.lastOp = Date.now(); rn.fails++;
+  if (c) { rn.bad[c.sym] = Date.now() + 15000; if (c.stage === 0 && !bought) rn.seq--; }
+  if (hard || bought || rn.fails >= 4) rnHalt(msg + (hard || bought ? ' · confira a operação e o saldo na Deriv' : ' · 4 falhas seguidas'));
+  else rnEv('info', msg + ' · tentando outra volatilidade');
+}
+function rnProposal(m) {
+  const c = rn.cur; if (!c) return false;
+  const pr = Number(m.proposal.payout), ask = Number(m.proposal.ask_price);
+  if (pr > 0 && ask > 0) { const r = pr / ask; if (r > 1.2 && r < 2.2) rn.rates[RN_SD[c.side].type] = r; }   // aprende o retorno real
+  return true;
+}
+function rnBought() { const c = rn.cur; if (!rn.pending || !c) return; c.bought = true; rn.fails = 0; clearTimeout(rn.to); rn.to = setTimeout(() => { if (rn.pending) rnFail('Sem resultado do contrato', true); }, 90000); }
+function rnOnResult(won, profit, cc) {
+  clearTimeout(rn.to); const cur = rn.cur || {}; rn.pending = false; owner = null; rn.lastOp = Date.now(); rn.fails = 0; profit = Number(profit) || 0;
+  const paid = (cc && Number(cc.buy_price) > 0) ? Number(cc.buy_price) : (cur.stake || 0);
+  rn.pl = sgR(rn.pl + profit); rn.st[won ? 'w' : 'l']++;
+  rn.log.unshift({ n: cur.seq, t: nowT(), name: (cur.name || '') + ' · ' + (cur.lbl || ''), k: cur.stage, stake: paid, p: profit }); rn.log = rn.log.slice(0, 60);
+  if (won) {
+    rn.st.sw++; rnEv('win', 'GANHOU', { amt: profit, name: cur.name, lbl: cur.lbl, stage: cur.stage });
+    rn.stage = 0; rn.cum = 0; rn.lossSyms = []; rn.vc = 0; rn.vReal = false;               // ciclo fechado com WIN: volta ao modo virtual
+  } else {
+    rn.cum = sgR(rn.cum + paid); if (cur.sym && !rn.lossSyms.includes(cur.sym)) rn.lossSyms.push(cur.sym);
+    if (cur.stage >= rn.cfg.gales) { rn.st.sl++; rnEv('loss', 'PERDEU a sequência', { amt: -paid, final: true }); rn.stage = 0; rn.cum = 0; rn.lossSyms = []; }
+    else { rn.stage++; rnEv('loss', 'PERDEU em ' + cur.name + ' · gale ' + rn.stage + ' em OUTRA volatilidade', { amt: -paid }); }
+  }
+  rn.cur = null;
+  if (rn.cfg.tp > 0 && rn.pl >= rn.cfg.tp) rnHalt('Stop Win atingido');
+  else if (rn.cfg.sl > 0 && rn.pl <= -rn.cfg.sl) rnHalt('Stop Loss atingido');
+  sgSave();
+}
+function rnFocus() {
+  let best = null;
+  SYMBOLS.forEach(s => { if (!rn.cfg.syms[s.symbol]) return; const e = rnEval(s.symbol); if (e && (!best || (e.ready && !best.e.ready) || (e.ready === best.e.ready && e.score > best.e.score))) best = { s, e }; });
+  if (!best) return null;
+  const d = (rn.d[best.s.symbol] || []).slice(-100), freq = new Array(10).fill(0); d.forEach(x => freq[x]++);
+  return { name: best.s.name, side: best.e.side, lbl: RN_SD[best.e.side].lbl, zone: RN_SD[best.e.side].zone, freq, n: d.length, ready: best.e.ready };
+}
+function rnView() {
+  const c = rn.cfg, now = Date.now();
+  return {
+    cfg: c, auto: rn.auto, pending: rn.pending, busy: !rn.pending && (sgPending || mx.pending || pt.pending || ai.pending), stage: rn.stage, cum: rn.cum, pl: rn.pl, st: rn.st, log: rn.log.slice(0, 40), ev: rn.ev.slice(-6), halt: rn.halt,
+    cur: rn.cur ? { name: rn.cur.name, lbl: rn.cur.lbl, stake: rn.cur.stake, stage: rn.cur.stage } : null, vc: rn.vc, vReal: rnReal(), vp: rn.vp.length,
+    scan: SYMBOLS.map(s => {
+      const y = s.symbol, en = !!c.syms[y], e = en ? rnEval(y) : null;
+      return { symbol: y, name: s.name, en, n: (rn.d[y] || []).length, blocked: rn.stage > 0 && rn.lossSyms.includes(y), cool: (rn.bad[y] || 0) > now,
+        e: e ? { lbl: RN_SD[e.side].lbl, z100: Number(e.z100.toFixed(2)), z20: Number(e.z20.toFixed(2)), streak: e.streak, pg: e.pg, ready: e.ready } : null };
+    }),
+    focus: rnFocus(), plan: rnPlan(c.stake, c.gales), nextStake: rn.stage > 0 ? engGale(rn.cum, rn.target, rnRate('DIGITOVER')) : c.stake,
+    rate: rnRate('DIGITOVER'), bal: balance, rigs: Object.keys(RN_RIG).map(k => ({ k, name: RN_RIG[k].name })),
+  };
+}
+function rnAction(b) {
+  const c = rn.cfg;
+  switch (b.m) {
+    case 'auto':
+      if (rn.auto) { rn.auto = false; rn.vp = []; rnEv('info', 'Rainha dos Dígitos parada'); break; }
+      if (!authorized) { rnEv('info', 'Sem conexão com a Deriv'); break; }
+      if (anyPending()) { rnEv('info', 'Aguarde a operação atual terminar'); break; }
+      stopOthers('rn');
+      rn.halt = ''; rn.stage = 0; rn.cum = 0; rn.lossSyms = []; rn.bad = {}; rn.fails = 0; rn.vc = 0; rn.vReal = false; rn.vp = []; rn.auto = true; rn.lastOp = 0;
+      rnEv('info', 'Rainha dos Dígitos ligada · escaneando as volatilidades'); sgSub(); rnScan(); break;
+    case 'stake': { const v = engNum(b.v); if (isFinite(v)) c.stake = Math.min(100, Math.max(.35, sgR(v))); break; }
+    case 'vN': { const v = Math.round(engNum(b.v)); if (isFinite(v)) { c.vN = Math.min(8, Math.max(0, v)); if (rn.stage === 0) { rn.vc = 0; rn.vReal = false; } } break; }
+    case 'gales': c.gales = 0; break;
+    case 'minChance': { const v = engNum(b.v); if (Number.isFinite(v)) c.minChance = Math.min(.90, Math.max(.55, v)); break; }
+    case 'rig': if (RN_RIG[b.v]) c.rig = b.v; break;
+    case 'tp': { const v = engNum(b.v); if (isFinite(v)) c.tp = Math.min(10000, Math.max(0, sgR(v))); break; }
+    case 'sl': { const v = engNum(b.v); if (isFinite(v)) c.sl = Math.min(10000, Math.max(1, sgR(v))); break; }
+    case 'sym': if (SYMBOLS.some(s => s.symbol === b.s)) { c.syms[b.s] = !c.syms[b.s]; sgSub(); } break;
+    case 'all': { const all = SYMBOLS.every(s => c.syms[s.symbol]); SYMBOLS.forEach(s => c.syms[s.symbol] = !all); sgSub(); break; }
+    case 'new':
+      if (rn.pending) { rnEv('info', 'Aguarde a operação atual terminar'); break; }
+      rn.pl = 0; rn.st = { w: 0, l: 0, sw: 0, sl: 0, vw: 0, vl: 0 }; rn.log = []; rn.seq = 0; rn.stage = 0; rn.cum = 0; rn.lossSyms = []; rn.vc = 0; rn.vReal = false; rn.vp = []; rn.halt = '';
+      rnEv('info', 'Nova sessão'); break;
+  }
+  sgSave();
+}
+
+/* =====================  PREFERIDO DOS TRADERS  ===================== */
+function ixEma(a, n) {                       // série EMA (semente = SMA dos n primeiros)
+  const k = 2 / (n + 1), o = new Array(a.length).fill(NaN); if (a.length < n) return o;
+  let e = 0; for (let i = 0; i < n; i++) e += a[i]; e /= n; o[n - 1] = e;
+  for (let i = n; i < a.length; i++) { e = a[i] * k + e * (1 - k); o[i] = e; } return o;
+}
+function ixRsi(a, n = 14) {                  // RSI de Wilder (último valor)
+  if (a.length < n + 1) return NaN; let g = 0, l = 0;
+  for (let i = 1; i <= n; i++) { const d = a[i] - a[i - 1]; if (d > 0) g += d; else l -= d; }
+  g /= n; l /= n;
+  for (let i = n + 1; i < a.length; i++) { const d = a[i] - a[i - 1]; g = (g * (n - 1) + Math.max(d, 0)) / n; l = (l * (n - 1) + Math.max(-d, 0)) / n; }
+  return l === 0 ? 100 : 100 - 100 / (1 + g / l);
+}
+const ixDm = (p, n) => { const a = p.slice(-(n + 1)); let s = 0; for (let i = 1; i < a.length; i++) s += Math.abs(a[i] - a[i - 1]); return a.length > 1 ? s / (a.length - 1) : 0; };
+/* =====================  CAÇADOR DE PROBABILIDADE  ===================== */
+const PT_RATE0 = { DIGITOVER: 1.23, DIGITUNDER: 1.23, DIGITEVEN: 1.95, DIGITODD: 1.95 };
+const PT_LBL = { DIGITOVER: 'Over 1', DIGITUNDER: 'Under 8', DIGITEVEN: 'Even', DIGITODD: 'Odd' };
+const pt = Object.assign(engMk('pt', { stake: .35, gales: 2, eoVirt: 4, tp: 2, sl: 5, syms: {} }, SYMBOLS.map(s => s.symbol)), { lossRow: 0, d: {}, rates: {} });
+if (!pt.cfg.v3) {   // migra state.json da versão Preferido dos Traders
+  Object.assign(pt.cfg, { stake: .35, gales: 2, eoVirt: 4, tp: 2, sl: 5, v3: true }); delete pt.cfg.mult;
+  SYMBOLS.forEach(s => pt.cfg.syms[s.symbol] = true);
+  pt.pl = 0; pt.log = []; pt.seq = 0; pt.st = { w: 0, l: 0, sw: 0, sl: 0, vw: 0, vl: 0 };
+}
+if (pt.cfg.vloss === undefined) { pt.cfg.vloss = true; pt.cfg.vneed = 1; }
+pt.vt = null; pt.vl = 0; pt.armed = false;
+const ptEv = (t, x, e) => engEv(pt, 'cacador', t, x, e), ptHalt = r => engHalt(pt, 'cacador', r);
+const ptRate = t => pt.rates[t] || PT_RATE0[t] || 1.23;
+const breakEvenStake = (cum, rate) => Math.max(0.35, Math.ceil((cum / (rate - 1)) * 100 - 1e-9) / 100);
+function ptReset() { pt.auto = false; pt.pending = false; owner = owner === 'pt' ? null : owner; clearTimeout(pt.to); pt.cur = null; pt.stage = 0; pt.cum = 0; pt.lossSyms = []; pt.lossRow = 0; pt.vt = null; pt.vl = 0; pt.armed = false; pt.d = {}; pt.ts = {}; pt.bad = {}; pt.fails = 0; pt.halt = ''; pt.pl = 0; }
+function ptEval(sym) {
+  const d = pt.d[sym] || []; if (d.length < 12) return null;
+  const c = pt.cfg, n = d.length; let run = 0;
+  const par = d[n - 1] % 2;
+  for (let i = n - 1; i >= 0 && d[i] % 2 === par; i--) run++;
+  const eo = { run: Math.min(run, c.eoVirt), raw: run, ready: run >= c.eoVirt, type: par === 0 ? 'DIGITODD' : 'DIGITEVEN', par: par === 0 ? 'Par' : 'Ímpar' };
+  return { eo, ready: eo.ready };
+}
+/* Loss virtual: simula a entrada Even/Odd no próximo tick; só entra real depois de N perdas virtuais */
+function ptVirtStart(S, sig) {
+  pt.vt = { sym: S.symbol, name: S.name, type: sig.type, lbl: PT_LBL[sig.type], t: Date.now() };
+  ptEv('info', 'VIRTUAL · ' + S.name + ' · ' + PT_LBL[sig.type] + ' · simulando (sem dinheiro)');
+}
+function ptVirtResolve(dg) {
+  const v = pt.vt; pt.vt = null;
+  const won = v.type === 'DIGITEVEN' ? dg % 2 === 0 : dg % 2 === 1;
+  if (won) { pt.st.vw++; pt.vl = 0; ptEv('info', 'Virtual ganhou em ' + v.name + ' (dígito ' + dg + ') · não entra · aguardando novo sinal'); }
+  else {
+    pt.st.vl++; pt.vl++;
+    if (pt.vl >= pt.cfg.vneed) { pt.armed = true; ptEv('info', 'LOSS VIRTUAL em ' + v.name + ' (dígito ' + dg + ') · próximo sinal entra REAL'); }
+    else ptEv('info', 'Loss virtual ' + pt.vl + '/' + pt.cfg.vneed + ' em ' + v.name + ' · simulando de novo');
+  }
+}
+function ptTick(sym, dg) {
+  if (!pt.cfg.syms[sym]) return;
+  if (pt.vt && pt.vt.sym === sym && pt.auto) ptVirtResolve(dg);
+  const a = pt.d[sym] || (pt.d[sym] = []); a.push(dg); if (a.length > 120) a.shift(); pt.ts[sym] = Date.now();
+  if (pt.auto) ptScan();
+}
+function ptScan() {
+  if (!pt.auto || pt.halt || pt.pending || rn.pending || mx.pending || ai.pending || sgPending || !authorized || !ws || ws.readyState !== 1) return;
+  const now = Date.now(); if (now - pt.lastOp < 2000) return;
+  const c = pt.cfg, st = pt.stage; let best = null;
+  if (pt.vt && now - pt.vt.t > 15000) pt.vt = null;
+  SYMBOLS.forEach(s => {
+    const y = s.symbol; if (!c.syms[y] || (pt.bad[y] || 0) > now || now - (pt.ts[y] || 0) > 5000) return;
+    const e = ptEval(y); if (!e || !e.ready) return;
+    const other = !pt.lossSyms.includes(y);
+    [e.eo].forEach(g => {
+      if (!g.ready) return;
+      const isEo = g === e.eo;
+      if (st > 0) { const need = breakEvenStake(pt.cum, ptRate(g.type)); if (need > balance || (c.sl > 0 && pt.pl - need < -c.sl)) return; }   // gale caro demais p/ este tipo: espera outro sinal
+      const score = (isEo ? 0 : 2) + (st > 0 && !other ? 1 : 0), str = isEo ? g.raw : g.n;                                                      // prioridade: Even/Odd (~95%) e, no gale, OUTRA volatilidade
+      if (!best || score < best.score || (score === best.score && str > best.str)) best = { s, score, str, sig: { type: g.type, bar: isEo ? null : g.bar } };
+    });
+  });
+  if (!best) return;
+  if (st === 0 && c.vloss && !pt.armed) { if (!pt.vt) ptVirtStart(best.s, best.sig); return; }   // só entra real depois do loss virtual
+  if (st === 0) { pt.armed = false; pt.vl = 0; }
+  ptEnter(best.s, best.sig);
+}
+function ptEnter(S, sig) {
+  const c = pt.cfg, st = pt.stage;
+  const stake = st === 0 ? sgR(Math.max(.35, c.stake)) : breakEvenStake(pt.cum, ptRate(sig.type));
+  if (stake > balance) return ptHalt('Saldo insuficiente ($' + stake.toFixed(2) + ')');
+  if (c.sl > 0 && pt.pl - stake < -c.sl) return ptHalt('Stop Loss: a próxima entrada passaria do limite');
+  const lbl = PT_LBL[sig.type];
+  pt.pending = true; owner = 'pt'; pt.lastOp = Date.now(); if (!st) pt.seq++;
+  const req = { proposal: 1, amount: stake, basis: 'stake', contract_type: sig.type, currency, duration: 1, duration_unit: 't', underlying_symbol: S.symbol, passthrough: { pt: 1 } };
+  if (sig.bar) req.barrier = sig.bar;
+  log('[cacador] enviando proposta:', JSON.stringify(req));
+  pt.cur = { sym: S.symbol, name: S.name, stake, stage: st, lbl, type: sig.type, seq: pt.seq, bought: false, req, re: false };
+  try { ws.send(JSON.stringify(req)); } catch (x) { ptFail('Falha ao enviar a ordem', false); return; }
+  clearTimeout(pt.to); pt.to = setTimeout(() => { if (pt.pending) ptFail('Sem resposta da Deriv', false); }, 6000);
+}
+/* libera sem operar (erro da API): mantém o stage atual e põe o ativo em cooldown */
+function ptRelease(cd) {
+  clearTimeout(pt.to); const c = pt.cur; pt.pending = false; owner = null; pt.cur = null; pt.lastOp = Date.now();
+  if (c) { pt.bad[c.sym] = Date.now() + cd; if (!c.stage && !c.bought) pt.seq--; }
+}
+function ptFail(msg, hard) {
+  const bought = !!(pt.cur && pt.cur.bought); ptRelease(10000); pt.fails++;
+  if (hard || bought || pt.fails >= 4) ptHalt(msg + (hard || bought ? ' · confira a operação e o saldo na Deriv' : ' · 4 falhas seguidas'));
+  else ptEv('info', msg + ' · buscando outro sinal');
+}
+/* proposta recebida: true = pode comprar */
+function ptProposal(m) {
+  const cur = pt.cur; if (!cur) return false;
+  const pr = Number(m.proposal.payout), ask = Number(m.proposal.ask_price), r = ask > 0 ? Math.round(pr / ask * 1000) / 1000 : 0;
+  log('[cacador] proposta:', cur.sym, cur.lbl, 'rate:', r, 'ask:', ask, 'payout:', pr);
+  if (!(r > 1)) { ptEv('info', 'Payout inválido em ' + cur.name + ' · ignorando'); ptRelease(10000); return false; }
+  pt.rates[cur.type] = r;                                                      // aprende o retorno real do tipo de contrato
+  if (cur.stage > 0 && !cur.re) {                                              // gale Break-Even: recupera só o acumulado perdido
+    const need = breakEvenStake(pt.cum, r);
+    if (Math.abs(need - cur.stake) >= .02) {
+      cur.re = true; cur.stake = need;
+      if (need > balance) { ptRelease(10000); ptHalt('Saldo insuficiente ($' + need.toFixed(2) + ')'); return false; }
+      if (pt.cfg.sl > 0 && pt.pl - need < -pt.cfg.sl) { ptRelease(10000); ptHalt('Stop Loss: o gale passaria do limite'); return false; }
+      try { ws.send(JSON.stringify(Object.assign({}, cur.req, { amount: need }))); } catch (x) { ptFail('Falha ao enviar a ordem', false); return false; }
+      clearTimeout(pt.to); pt.to = setTimeout(() => { if (pt.pending) ptFail('Sem resposta da Deriv', false); }, 6000);
+      return false;
+    }
+  }
+  cur.net = Math.round((r - 1) * 100);
+  ptEv(cur.stage ? 'gale' : 'signal', (cur.stage ? 'GALE' : 'ENTRADA') + ' · ' + cur.name + ' · ' + cur.lbl, { name: cur.name, lbl: cur.lbl + ' · +' + cur.net + '%', stake: cur.stake, stage: cur.stage });
+  return true;
+}
+function ptBought() { const c = pt.cur; if (!pt.pending || !c) return; c.bought = true; pt.fails = 0; clearTimeout(pt.to); pt.to = setTimeout(() => { if (pt.pending) ptFail('Sem resultado do contrato', true); }, 90000); }
+function ptOnResult(won, profit, cc) {
+  clearTimeout(pt.to); const cur = pt.cur || {}; pt.pending = false; owner = null; pt.lastOp = Date.now(); pt.fails = 0; pt.vl = 0; pt.armed = false; profit = Number(profit) || 0;
+  const paid = (cc && Number(cc.buy_price) > 0) ? Number(cc.buy_price) : (cur.stake || 0);
+  pt.pl = sgR(pt.pl + profit); pt.st[won ? 'w' : 'l']++;
+  pt.log.unshift({ n: cur.seq, t: nowT(), name: (cur.name || '') + ' · ' + (cur.lbl || ''), k: cur.stage, stake: paid, p: profit }); pt.log = pt.log.slice(0, 60);
+  if (cur.sym) pt.bad[cur.sym] = Date.now() + 10000;
+  if (won) { pt.st.sw++; pt.lossRow = 0; pt.stage = 0; pt.cum = 0; pt.lossSyms = []; ptEv('win', 'GANHOU', { amt: profit, name: cur.name, lbl: cur.lbl, stage: cur.stage }); }
+  else {
+    pt.cum = sgR(pt.cum + paid); if (cur.sym && !pt.lossSyms.includes(cur.sym)) pt.lossSyms.push(cur.sym);
+    if (cur.stage < pt.cfg.gales) { pt.stage = cur.stage + 1; ptEv('loss', 'PERDEU em ' + cur.name + ' · gale ' + pt.stage + ' no próximo sinal', { amt: -paid }); }
+    else { pt.st.sl++; pt.lossRow++; pt.stage = 0; pt.cum = 0; pt.lossSyms = []; ptEv('loss', 'PERDEU a sequência', { amt: -paid, final: true }); }
+  }
+  pt.cur = null;
+  if (pt.cfg.tp > 0 && pt.pl >= pt.cfg.tp) ptHalt('Stop Win atingido');
+  else if (pt.cfg.sl > 0 && pt.pl <= -pt.cfg.sl) ptHalt('Stop Loss atingido');
+  else if (pt.lossRow >= 3) ptHalt('Pausa de segurança: 3 sequências perdidas seguidas');
+  sgSave();
+}
+function ptFocus() {
+  const c = pt.cfg; let best = null;
+  SYMBOLS.forEach(s => {
+    if (!c.syms[s.symbol]) return; const e = ptEval(s.symbol); if (!e) return;
+    const sc = (e.ready ? 100 : 0) + (e.eo.run / c.eoVirt) * 10;
+    if (!best || sc > best.sc) best = { s, e, sc };
+  });
+  if (!best) return null;
+  const d = pt.d[best.s.symbol].slice(-100), n = d.length, ev = d.filter(v => v % 2 === 0).length, ext = d.filter(v => v <= 1 || v >= 8).length;
+  const evP = Math.round(ev / n * 100), exP = Math.round(ext / n * 100);
+  return { name: best.s.name, n, last: d.slice(-12), run: Math.min(12, best.e.eo.raw), even: evP, odd: 100 - evP, ext: exP, safe: 100 - exP, ready: best.e.ready };
+}
+function ptPlan() {
+  const c = pt.cfg, rE = ptRate('DIGITEVEN');
+  const seq = r => { let cum = c.stake; const gs = []; for (let i = 0; i < c.gales; i++) { const s = breakEvenStake(cum, r); gs.push(s); cum = sgR(cum + s); } return { gs, total: sgR(cum) }; };
+  return { rE, eo: seq(rE) };
+}
+function ptView() {
+  const c = pt.cfg, P = ptPlan();
+  return {
+    cfg: c, auto: pt.auto, pending: pt.pending, busy: !pt.pending && (sgPending || mx.pending || rn.pending || ai.pending), stage: pt.stage, cum: pt.cum, pl: pt.pl, st: pt.st, lossRow: pt.lossRow, log: pt.log.slice(0, 40), ev: pt.ev.slice(-6), halt: pt.halt,
+    cur: pt.cur ? { name: pt.cur.name, lbl: pt.cur.lbl, stake: pt.cur.stake, stage: pt.cur.stage } : null,
+    scan: SYMBOLS.map(s => {
+      const y = s.symbol, en = !!c.syms[y], e = en ? ptEval(y) : null;
+      return { symbol: y, name: s.name, en, nd: (pt.d[y] || []).length, blocked: pt.stage > 0 && pt.lossSyms.includes(y), cool: (pt.bad[y] || 0) > Date.now(), e };
+    }),
+    virt: { on: !!c.vloss, need: c.vneed, vl: pt.vl, armed: pt.armed, vt: pt.vt ? { name: pt.vt.name, lbl: pt.vt.lbl } : null },
+    focus: ptFocus(), plan: P, rate: P.rE, nextStake: pt.stage > 0 ? breakEvenStake(pt.cum, P.rE) : c.stake, bal: balance,
+  };
+}
+function ptAction(b) {
+  const c = pt.cfg;
+  switch (b.m) {
+    case 'auto':
+      if (pt.auto) { pt.auto = false; ptEv('info', 'Caçador de Probabilidade parado'); break; }
+      if (!authorized) { ptEv('info', 'Sem conexão com a Deriv'); break; }
+      if (anyPending()) { ptEv('info', 'Aguarde a operação atual terminar'); break; }
+      stopOthers('pt');
+      pt.halt = ''; pt.stage = 0; pt.cum = 0; pt.lossSyms = []; pt.lossRow = 0; pt.bad = {}; pt.fails = 0; pt.vt = null; pt.vl = 0; pt.armed = false; pt.auto = true; pt.lastOp = 0;
+      ptEv('info', 'Caçador de Probabilidade ligado · escaneando as volatilidades'); sgSub(); ptScan(); break;
+    case 'stake': { const v = engNum(b.v); if (isFinite(v)) c.stake = Math.min(100, Math.max(.35, sgR(v))); break; }
+    case 'gales': { const v = Math.round(engNum(b.v)); if (v >= 0 && v <= 4) c.gales = v; break; }
+    case 'virt': { const v = Math.round(engNum(b.v)); if (v >= 3 && v <= 6) c.eoVirt = v; break; }
+    case 'vneed': { const v = Math.round(engNum(b.v)); if (v >= 1 && v <= 3) { c.vneed = v; c.vloss = true; pt.vl = 0; pt.armed = false; pt.vt = null; } break; }
+    case 'voff': c.vloss = false; pt.vl = 0; pt.armed = false; pt.vt = null; break;
+    case 'tp': { const v = engNum(b.v); if (isFinite(v)) c.tp = Math.min(10000, Math.max(0, sgR(v))); break; }
+    case 'sl': { const v = engNum(b.v); if (isFinite(v)) c.sl = Math.min(10000, Math.max(1, sgR(v))); break; }
+    case 'sym': if (SYMBOLS.some(s => s.symbol === b.s)) { c.syms[b.s] = !c.syms[b.s]; sgSub(); } break;
+    case 'all': { const all = SYMBOLS.every(s => c.syms[s.symbol]); SYMBOLS.forEach(s => c.syms[s.symbol] = !all); sgSub(); break; }
+    case 'new':
+      if (pt.pending) { ptEv('info', 'Aguarde a operação atual terminar'); break; }
+      pt.pl = 0; pt.st = { w: 0, l: 0, sw: 0, sl: 0, vw: 0, vl: 0 }; pt.log = []; pt.seq = 0; pt.stage = 0; pt.cum = 0; pt.lossSyms = []; pt.lossRow = 0; pt.halt = ''; pt.vt = null; pt.vl = 0; pt.armed = false;
+      ptEv('info', 'Nova sessão'); break;
+  }
+  sgSave();
+}
+
+/* =====================  IA OPERADORA 4.3 · aprendizado contínuo com validação  =====================
+   Roda inteira no servidor, sem API externa. Uma rede neural (MLP 214→64→2×10, ~15 mil pesos) aprende a cada tick de TODAS as volatilidades marcadas
+   (treino online após cada novo tick; histórico apenas como contexto) e prevê a distribuição do próximo dígito (1 tick) e do dígito 2 ticks à frente. Dessas duas
+   distribuições saem as chances de TODOS os contratos de dígitos: Over/Under (qualquer barreira), Par/Ímpar e Matches/Differs.
+   A cada ciclo ela escolhe sozinha o contrato, a duração e a volatilidade de maior vantagem (chance × retorno real − 1).
+   Operação sem gale por padrão: stake fixa pequena, payout REAL conferido antes da compra e stops de sessão. A confiança no modelo é medida em tempo real (ganho de log-loss sobre o acaso, antes de treinar em
+   cada amostra) e, fora do modo Livre, as previsões são encolhidas para o acaso quando a rede ainda não provou que bate o acaso.
+   Sem permissão por entrada: quem limita são o Stop Win/Loss, o saldo e a checagem do ciclo completo antes de começar. */
+const AI_BRAIN = path.join(DATA_DIR, 'ai-brain.json');
+const NI = 214, NH = 80, NO = 20, LN10 = Math.LN10;
+const brain = { W1: new Float64Array(NH * NI), b1: new Float64Array(NH), W2: new Float64Array(NO * NH), b2: new Float64Array(NO), n: [0, 0], g: [0, 0], dirty: false, lr: .01, wd: 1e-4 };
+function brainInit() {
+  const s1 = 1.7 * Math.sqrt(1 / NI), s2 = .3 * Math.sqrt(1 / NH);
+  for (let i = 0; i < brain.W1.length; i++) brain.W1[i] = (Math.random() * 2 - 1) * s1;
+  for (let i = 0; i < brain.W2.length; i++) brain.W2[i] = (Math.random() * 2 - 1) * s2;
+  brain.b1.fill(0); brain.b2.fill(0); brain.n = [0, 0]; brain.g = [0, 0]; brain.dirty = true;
+}
+function brainLoad() {
+  try {
+    const j = JSON.parse(fs.readFileSync(AI_BRAIN, 'utf8'));
+    if (j && j.v === 2 && j.W1.length === NH * NI && j.W2.length === NO * NH && j.b1.length === NH && j.b2.length === NO) {
+      brain.W1.set(j.W1); brain.b1.set(j.b1); brain.W2.set(j.W2); brain.b2.set(j.b2); brain.n = [Number(j.n[0]) || 0, Number(j.n[1]) || 0]; brain.g = [Number(j.g[0]) || 0, Number(j.g[1]) || 0]; return;
+    }
+  } catch (e) { /* sem cérebro salvo */ }
+  brainInit();
+}
+function brainSave() {
+  if (!brain.dirty) return; brain.dirty = false;
+  const r = a => Array.from(a, v => Math.round(v * 1e6) / 1e6);
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(AI_BRAIN, JSON.stringify({ v: 2, W1: r(brain.W1), b1: r(brain.b1), W2: r(brain.W2), b2: r(brain.b2), n: brain.n, g: brain.g })); } catch (e) { log('[ia] não consegui salvar o cérebro:', e.message); }
+}
+brainLoad(); setInterval(() => { brainSave(); if (typeof ai !== 'undefined') sgSave(); }, 60000).unref(); process.on('SIGTERM', () => { brainSave(); process.exit(0); });
+
+/* contratos candidatos: cada um é um conjunto de dígitos vencedores */
+const AI_C = (() => {
+  const L = [], add = (fam, type, b, lbl, f) => { const w = []; for (let x = 0; x < 10; x++) w.push(!!f(x)); L.push({ fam, type, b, lbl, w, prior: w.filter(Boolean).length / 10, key: type + (b === undefined ? '' : b) }); };
+  for (let b = 0; b <= 8; b++) add('ou', 'DIGITOVER', b, 'Over ' + b, x => x > b);
+  for (let b = 1; b <= 9; b++) add('ou', 'DIGITUNDER', b, 'Under ' + b, x => x < b);
+  add('eo', 'DIGITEVEN', undefined, 'Par', x => x % 2 === 0); add('eo', 'DIGITODD', undefined, 'Ímpar', x => x % 2 === 1);
+  for (let b = 0; b <= 9; b++) add('md', 'DIGITMATCH', b, 'Matches ' + b, x => x === b);
+  for (let b = 0; b <= 9; b++) add('md', 'DIGITDIFF', b, 'Differs ' + b, x => x !== b);
+  return L;
+})();
+const AI_MODES = { rig: { name: 'Seletiva', min: .02 }, nor: { name: 'Equilibrada', min: .005 }, free: { name: 'Flexível positiva', min: .002 } };
+const AI_FAMN = { ou: 'Over/Under', eo: 'Par/Ímpar', md: 'Matches/Differs' };
+const ai = Object.assign(engMk('ai', { stake: .35, gales: 0, mode: 'nor', minProfit: 0, minChance: .70, explore: true, galeMode: 'be', fam: { ou: true, eo: true, md: true }, dur: { t1: true, t2: true }, cool: 4, tp: 3, sl: 5, syms: {} }, SYMBOLS.map(s => s.symbol)),
+  { d: {}, rates: {}, avoid: {}, eval: Object.assign({}, (saved.ai && saved.ai.eval) || {}), thinking: false, lastScan: 0, lastWait: 0, diary: [], hist: [], stage: 0, cum: 0, target: 0, lossSyms: [], skips: 0 });
+// Migração IA 4.1: cérebro novo, validação reiniciada e limites DEMO conservadores.
+if (!ai.cfg.v4) {
+  ai.eval = {}; // a rede 80-neurônios é nova: não reutiliza validação do cérebro antigo
+  ai.cfg.mode = 'nor'; ai.cfg.gales = 0; ai.cfg.minProfit = 0; ai.cfg.minChance = .55; ai.cfg.explore = true; ai.cfg.galeMode = 'be'; ai.cfg.sl = 5; ai.cfg.cool = 4;
+  SYMBOLS.forEach(s => { ai.cfg.syms[s.symbol] = true; });
+  ai.cfg.v2 = true; ai.cfg.v4 = true;
+}
+if (!AI_MODES[ai.cfg.mode]) ai.cfg.mode = 'nor';
+ai.cfg.minChance = .55; // compatibilidade: corte fixo removido; decisão usa EV relativo ao payout
+ai.cfg.gales = 0; ai.cfg.galeMode = 'be';
+if (ai.cfg.galeMode !== 'be') ai.cfg.galeMode = 'full';
+ai.cfg.gales = 0;
+ai.cfg.fam = Object.assign({ ou: true, eo: true, md: true }, ai.cfg.fam); ai.cfg.dur = Object.assign({ t1: true, t2: true }, ai.cfg.dur);
+ai.st.ew = Number(ai.st.ew) || 0; ai.st.lossRun = Math.max(0, Number(ai.st.lossRun) || 0); if (!ai.st.cs || typeof ai.st.cs !== 'object') ai.st.cs = {};
+const aiEv = (t, x, e) => engEv(ai, 'ia', t, x, e), aiHalt = r => engHalt(ai, 'ia', r);
+const aiRate = k => ai.rates[k.key] || Math.round(0.965 / k.prior * 100) / 100;               // retorno aprendido da Deriv (ou estimado)
+const aiGale = (cum, target, r) => Math.max(.35, Math.ceil(((cum + (ai.cfg.galeMode === 'be' ? 0 : target)) / (r - 1)) * 100 - 1e-9) / 100);   // 'be' = só recupera a perda, sem lucro
+const aiSkill = () => brain.g[0] / LN10 * 100;                                                             // ganho da rede sobre o acaso, em %
+const aiSi = sym => Math.max(0, SYMBOLS.findIndex(s => s.symbol === sym));
+function aiDiary(k, x, sym) { ai.diary.unshift({ t: nowT(), k, x: String(x).slice(0, 220), s: sym || '' }); ai.diary = ai.diary.slice(0, 14); }
+function aiReset() { ai.auto = false; ai.pending = false; owner = owner === 'ai' ? null : owner; clearTimeout(ai.to); ai.cur = null; ai.thinking = false; ai.d = {}; ai.ts = {}; ai.bad = {}; ai.fails = 0; ai.halt = ''; ai.pl = 0; ai.hist = []; ai.diary = []; ai.stage = 0; ai.cum = 0; ai.target = 0; ai.lossSyms = []; }
+
+/* ---- rede neural ---- */
+function aiFeat(d, end, si) {                       // usa só d[0..end-1]: 16 últimos dígitos + frequências (100/50/20/10) + sequências + volatilidade
+  const x = new Float64Array(NI);
+  for (let k = 1; k <= 16; k++) { const v = d[end - k]; if (v !== undefined) x[(k - 1) * 10 + v] = 1; }
+  const f = (o, n) => { const a = d.slice(Math.max(0, end - n), end); for (let i = 0; i < 10; i++) x[o + i] = -.1; a.forEach(v => x[o + v] += 1 / a.length); };
+  f(160, 100); f(170, 50); f(180, 20); f(190, 10);
+  const l = d[end - 1]; let rp = 0, rs = 0, rd = 0;
+  for (let i = end - 1; i >= 0 && d[i] % 2 === l % 2; i--) rp++;
+  for (let i = end - 1; i >= 0 && (d[i] >= 5) === (l >= 5); i--) rs++;
+  for (let i = end - 1; i >= 0 && d[i] === l; i--) rd++;
+  x[200] = l % 2 ? 1 : -1; x[201] = Math.min(rp, 8) / 8; x[202] = (l >= 5 ? 1 : -1) * Math.min(rs, 8) / 8; x[203] = Math.min(rd, 5) / 5;
+  x[204 + si] = 1; return x;
+}
+function brainFwd(x, head) {
+  const h = new Float64Array(NH), p = new Float64Array(10), off = head * 10;
+  for (let j = 0; j < NH; j++) { let s = brain.b1[j]; const r = j * NI; for (let i = 0; i < NI; i++) s += brain.W1[r + i] * x[i]; h[j] = Math.tanh(s); }
+  let mx = -1e9; for (let k = 0; k < 10; k++) { let s = brain.b2[off + k]; const r = (off + k) * NH; for (let j = 0; j < NH; j++) s += brain.W2[r + j] * h[j]; p[k] = s; if (s > mx) mx = s; }
+  let z = 0; for (let k = 0; k < 10; k++) { p[k] = Math.exp(p[k] - mx); z += p[k]; } for (let k = 0; k < 10; k++) p[k] /= z;
+  return { h, p };
+}
+function brainStep(x, head, y) {                   // mede o acerto ANTES de treinar (avaliação honesta) e então treina 1 passo
+  const { h, p } = brainFwd(x, head), off = head * 10, lr = Math.max(.004, brain.lr / Math.sqrt(1 + brain.n[head] / 30000)), wd = brain.wd;
+  const gain = LN10 + Math.log(Math.max(p[y], 1e-9)), n = ++brain.n[head], a = n < 500 ? 1 / n : .002;
+  brain.g[head] += a * (gain - brain.g[head]);
+  const dz = Float64Array.from(p); dz[y] -= 1; const dh = new Float64Array(NH);
+  for (let k = 0; k < 10; k++) { const r = (off + k) * NH; for (let j = 0; j < NH; j++) { dh[j] += brain.W2[r + j] * dz[k]; brain.W2[r + j] -= lr * (dz[k] * h[j] + wd * brain.W2[r + j]); } brain.b2[off + k] -= lr * dz[k]; }
+  for (let j = 0; j < NH; j++) { const g = dh[j] * (1 - h[j] * h[j]), r = j * NI; for (let i = 0; i < NI; i++) { if (x[i] !== 0) brain.W1[r + i] -= lr * (g * x[i] + wd * brain.W1[r + i]); } brain.b1[j] -= lr * g; }
+  brain.dirty = true;
+}
+function aiEvalStep(sym, head, x, y) {
+  // Avaliação prequential: pontua antes do treino, por mercado e horizonte.
+  // A janela móvel evita que um bom passado esconda uma degradação recente.
+  const p = brainFwd(x, head).p[y], gain = LN10 + Math.log(Math.max(p, 1e-9));
+  const ev = ai.eval[sym] || (ai.eval[sym] = { h1: { n: 0, mean: 0, m2: 0 }, h2: { n: 0, mean: 0, m2: 0 } });
+  const a = ev[head === 0 ? 'h1' : 'h2'];
+  a.n = Number(a.n) || 0; a.mean = Number(a.mean) || 0; a.m2 = Number(a.m2) || 0;
+  if (!Array.isArray(a.recent)) a.recent = [];
+  a.n++; const delta = gain - a.mean; a.mean += delta / a.n; a.m2 += delta * (gain - a.mean);
+  a.recent.push(gain); if (a.recent.length > 500) a.recent.shift();
+  // Mudança forte: janela antiga positiva e últimos 100 resultados negativos.
+  // Exige nova validação após o alerta, sem apagar o histórico de auditoria.
+  if (a.recent.length === 500 && a.n - (Number(a.driftAt) || 0) > 500) {
+    const oldMean = a.recent.slice(0, 400).reduce((v, z) => v + z, 0) / 400;
+    const newMean = a.recent.slice(400).reduce((v, z) => v + z, 0) / 100;
+    if (oldMean > .02 && newMean < 0 && oldMean - newMean > .05) {
+      a.driftAt = a.n;
+      aiDiary('info', sym + ' · mudança de comportamento detectada; confiança suspensa para revalidação');
+    }
+  }
+}
+function aiLearn(sym) {
+  const d = ai.d[sym] || [], n = d.length; if (n < 22) return; const si = aiSi(sym), y = d[n - 1];
+  const x1 = aiFeat(d, n - 1, si), x2 = aiFeat(d, n - 2, si);
+  aiEvalStep(sym, 0, x1, y); aiEvalStep(sym, 1, x2, y);
+  brainStep(x1, 0, y); brainStep(x2, 1, y);
+}
+function aiStatPredict(d, horizon = 1) {
+  // Baseline estatístico com suavização Bayesiana: frequência recente + transições
+  // condicionais. Sem amostra suficiente, retorna próximo de uniforme (não inventa padrão).
+  const n = d.length, q = new Float64Array(10); if (n < 30) { q.fill(.1); return q; }
+  const start = Math.max(0, n - 250), counts = new Float64Array(10); let total = 0;
+  for (let i = start; i < n; i++) { counts[d[i]]++; total++; }
+  const global = new Float64Array(10); for (let k = 0; k < 10; k++) global[k] = (counts[k] + 2) / (total + 20);
+  const last = d[n - 1], trans = new Float64Array(10); let support = 0;
+  // horizon=2 uses two-step observed transitions; horizon=1 uses adjacent transitions.
+  const lag = horizon === 2 ? 2 : 1;
+  for (let i = start; i + lag < n; i++) if (d[i] === last) { trans[d[i + lag]]++; support++; }
+  const cond = new Float64Array(10); for (let k = 0; k < 10; k++) cond[k] = (trans[k] + 8 * global[k]) / (support + 8);
+  // Conditional signal is deliberately shrunk unless it has meaningful support.
+  const w = Math.min(.35, support / (support + 80));
+  let z = 0; for (let k = 0; k < 10; k++) { q[k] = (1 - w) * global[k] + w * cond[k]; z += q[k]; }
+  for (let k = 0; k < 10; k++) q[k] /= z;
+  return q;
+}
+function aiPredict(sym) {
+  const d = ai.d[sym] || []; if (d.length < 30) return null;
+  const x = aiFeat(d, d.length, aiSi(sym));
+  const n1 = brainFwd(x, 0).p, n2 = brainFwd(x, 1).p;
+  const s1 = aiStatPredict(d, 1), s2 = aiStatPredict(d, 2);
+  // Ensemble: rede + estatística. Antes de demonstrar habilidade, reduz o peso da rede.
+  const t1 = aiTrust(sym, 0), t2 = aiTrust(sym, 1);
+  const w1 = .15 + .55 * t1, w2 = .15 + .55 * t2;
+  const blend = (a, b, w) => { const o = new Float64Array(10); let z = 0; for (let k=0;k<10;k++){o[k]=w*a[k]+(1-w)*b[k];z+=o[k];} for(let k=0;k<10;k++)o[k]/=z; return o; };
+  return { q1: blend(n1, s1, w1), q2: blend(n2, s2, w2), neural1:n1, neural2:n2, stat1:s1, stat2:s2 };
+}
+function aiTrust(sym, head = 0) {
+  const ev = ai.eval[sym], a = ev && ev[head === 0 ? 'h1' : 'h2'];
+  if (!a || !Array.isArray(a.recent) || a.recent.length < 120) return 0;
+  if (Number(a.driftAt) > 0 && a.n - a.driftAt < 120) return 0;
+  const v = a.recent, mean = v.reduce((z, x) => z + x, 0) / v.length;
+  let ss = 0; for (const x of v) ss += (x - mean) * (x - mean);
+  const variance = ss / Math.max(1, v.length - 1), se = Math.sqrt(Math.max(variance, 1e-12) / v.length), t = mean / se;
+  if (mean <= 0 || t <= 1.25) return 0;
+  return Math.max(0, Math.min(1, (t - 1.25) / 3));
+}
+function aiBest(sym) {
+  const pr = aiPredict(sym); if (!pr) return null;
+  const c = ai.cfg; let best = null;
+  for (const dur of [1, 2]) {
+    if (!c.dur['t' + dur]) continue;
+    let tr = aiTrust(sym, dur === 1 ? 0 : 1), explore = false;
+    if (tr <= 0) {
+      const ev = ai.eval[sym] || {}, va = ev[dur === 1 ? 'h1' : 'h2'];
+      const seen = va && Array.isArray(va.recent) ? va.recent.length : 0;
+      // Exploração DEMO: após 120 previsões prévias, usa mistura moderada
+      // com 50% do sinal neural enquanto ainda não há evidência estatística forte.
+      if (!c.explore || accType === 'real' || seen < 120) continue;
+      tr = .50; explore = true;
+    }
+    const q = dur === 1 ? pr.q1 : pr.q2;
+    for (const k of AI_C) {
+      if (!c.fam[k.fam] || (ai.avoid[k.key] || 0) > Date.now()) continue; const rate = aiRate(k); if ((rate - 1) * 100 < c.minProfit) continue;
+      let pn = 0; for (let x = 0; x < 10; x++) if (k.w[x]) pn += q[x]; pn = Math.min(.995, Math.max(.005, pn));
+      const p = k.prior + tr * (pn - k.prior), edge = p * rate - 1, score = edge;
+      // Não exige 65–80% fixos: cada contrato tem uma taxa-base e payout diferentes.
+      // A seleção compara diretamente a probabilidade estimada com o break-even do payout estimado.
+      if (!best || score > best.score) best = { k, dur, p, pn, rate, edge, score, trust: tr, explore };
+    }
+  }
+  return best;
+}
+function aiTick(sym, dg) {
+  if (!ai.cfg.syms[sym]) return;
+  const a = ai.d[sym] || (ai.d[sym] = []); a.push(dg); if (a.length > 150) a.shift(); ai.ts[sym] = Date.now();
+  aiLearn(sym);
+  if (ai.auto) aiScan();
+}
+/* ---- operação ---- */
+function aiPlan(rate) {
+  const c = ai.cfg, s0 = sgR(Math.max(.35, c.stake)), target = sgR(s0 * (rate - 1)); let cum = s0; const stakes = [s0];
+  for (let k = 1; k <= c.gales; k++) { const sk = aiGale(cum, target, rate); stakes.push(sk); cum = sgR(cum + sk); }
+  return { stakes, total: sgR(cum), target };
+}
+function aiScan() {
+  if (!ai.auto || ai.halt || anyPending() || !authorized || !ws || ws.readyState !== 1) return;
+  const now = Date.now(), c = ai.cfg; if (now - ai.lastOp < (ai.stage > 0 ? 1500 : c.cool * 1000) || now - ai.lastScan < 800) return; ai.lastScan = now;
+  const en = SYMBOLS.filter(s => c.syms[s.symbol]); if (ai.stage > 0 && en.length && en.every(s => ai.lossSyms.includes(s.symbol))) ai.lossSyms = [];
+  let best = null;
+  en.forEach(s => {
+    if ((ai.bad[s.symbol] || 0) > now || now - (ai.ts[s.symbol] || 0) > 6000 || (ai.stage > 0 && ai.lossSyms.includes(s.symbol))) return;
+    const b = aiBest(s.symbol); if (b && (!best || b.score > best.b.score)) best = { S: s, b };
+  });
+  if (!best) {
+    if (now - ai.lastWait > 60000) {
+      ai.lastWait = now;
+      const fresh = en.filter(s => now - (ai.ts[s.symbol] || 0) <= 6000);
+      const withData = fresh.filter(s => (ai.d[s.symbol] || []).length >= 30).length;
+      const explored = fresh.filter(s => { const e = ai.eval[s.symbol] || {}; return ['h1','h2'].some(h => e[h] && Array.isArray(e[h].recent) && e[h].recent.length >= 40); }).length;
+      const validated = fresh.filter(s => aiTrust(s.symbol, 0) > 0 || aiTrust(s.symbol, 1) > 0).length;
+      aiDiary('wait', 'Sem candidato dentro do limite de EV. Fluxo ativo: ' + fresh.length + '/' + en.length + ' mercados · dados suficientes: ' + withData + ' · elegíveis para exploração: ' + explored + ' · validação positiva: ' + validated + '. A IA continua analisando.');
+    }
+    return;
+  }
+  const need = best.b.explore ? -0.025 : 0.005; // DEMO experimental: perda esperada estimada limitada a 2,5%; validado exige EV positivo
+  if (best.b.edge < need) {
+    if (now - ai.lastWait > 60000) { ai.lastWait = now; aiDiary('wait', 'Melhor opção: ' + best.b.k.lbl + ' · ' + best.b.dur + 't · ' + best.S.name + ' · vantagem ' + (best.b.edge * 100).toFixed(1) + '% (exigido ' + (need * 100).toFixed(0) + '%) · aguardando'); }
+    return;
+  }
+  aiEnter(best.S, best.b);
+}
+function aiEnter(S, b) {
+  const c = ai.cfg, st = ai.stage, k = b.k;
+  if (st === 0) {
+    const plan = aiPlan(b.rate);
+    if (plan.total > balance) return aiHalt('Saldo insuficiente para cobrir o ciclo completo ($' + plan.total.toFixed(2) + ')');
+    if (c.sl > 0 && ai.pl - plan.total < -c.sl) return aiHalt('Stop Loss: sem margem para um ciclo completo ($' + plan.total.toFixed(2) + ')');
+    ai.cum = 0; ai.target = sgR(Math.max(.35, c.stake) * (b.rate - 1)); ai.seq++;
+  }
+  const stake = st === 0 ? sgR(Math.max(.35, b.explore ? .35 : c.stake)) : aiGale(ai.cum, ai.target, b.rate);
+  if (stake > balance) return aiHalt('Saldo insuficiente para o gale ' + st);
+  if (c.sl > 0 && ai.pl - stake < -c.sl) return aiHalt('Stop Loss: o próximo gale passaria do limite');
+  const lbl = k.lbl + ' · ' + b.dur + (b.dur > 1 ? ' ticks' : ' tick');
+  ai.pending = true; owner = 'ai'; ai.lastOp = Date.now();
+  const req = { proposal: 1, amount: stake, basis: 'stake', contract_type: k.type, currency, duration: b.dur, duration_unit: 't', underlying_symbol: S.symbol, passthrough: { ai: 1 } };
+  if (k.b !== undefined) req.barrier = String(k.b);
+  ai.cur = { sym: S.symbol, name: S.name, stake, stage: st, lbl, key: k.key, lblk: k.lbl, prior: k.prior, p: b.p, edge: b.edge, rate: b.rate, explore: !!b.explore, req, seq: ai.seq, bought: false, rt: false };
+  aiDiary('enter', (b.explore ? 'EXPERIMENTAL DEMO · ' : '') + S.name + ' · ' + lbl + ' · $' + stake.toFixed(2) + ' · chance estimada (modelo, não garantia) ' + (b.p * 100).toFixed(1) + '% · retorno estimado x' + b.rate.toFixed(2) + ' · EV ' + (b.edge * 100).toFixed(1) + '%', S.symbol);
+  try { ws.send(JSON.stringify(req)); } catch (x) { aiFail('Falha ao enviar a ordem', false); return; }
+  clearTimeout(ai.to); ai.to = setTimeout(() => { if (ai.pending) aiFail('Sem resposta da Deriv', false); }, 25000);
+}
+function aiRelease(cd) {                              // anti-deadlock: libera, mantém o estágio e esfria a volatilidade
+  clearTimeout(ai.to); const c = ai.cur; ai.pending = false; owner = null; ai.cur = null; ai.lastOp = Date.now();
+  if (c) { ai.bad[c.sym] = Date.now() + cd; if (c.stage === 0 && !c.bought) ai.seq--; }
+}
+function aiFail(msg, hard) {
+  const bought = !!(ai.cur && ai.cur.bought); aiRelease(15000); ai.fails++;
+  if (hard || bought || ai.fails >= 4) aiHalt(msg + (hard || bought ? ' · confira a operação e o saldo na Deriv' : ' · 4 falhas seguidas'));
+  else aiEv('info', msg + ' · a IA tenta outra opção');
+}
+function aiProposal(m) {
+  const c = ai.cur; if (!c) return false;
+  if (!ai.auto) { aiDiary('skip', 'Compra cancelada: operação automática foi desligada antes da execução', c.sym); aiRelease(0); return false; }
+  const pr = Number(m.proposal.payout), ask = Number(m.proposal.ask_price), r = ask > 0 ? pr / ask : 0;
+  if (!(r > 1.01 && r < 15)) { aiRelease(15000); return false; }
+  if (!(ask > 0) || ask > balance || (ai.cfg.sl > 0 && ai.pl - ask < -ai.cfg.sl)) { aiDiary('skip', 'Proposta recusada: preço real excede saldo ou Stop Loss', c.sym); aiRelease(15000); return false; }
+  ai.rates[c.key] = Math.round(r * 100) / 100;
+  if ((r - 1) * 100 < ai.cfg.minProfit - 1) { aiDiary('skip', c.name + ' · ' + c.lbl + ' paga só +' + Math.round((r - 1) * 100) + '% · pulado'); aiRelease(15000); return false; }
+  const realEdge = Number(c.p) * r - 1, requiredEdge = c.explore && accType === 'demo' ? -.035 : AI_MODES[ai.cfg.mode].min;
+  if (!Number.isFinite(realEdge) || realEdge < requiredEdge) {
+    aiDiary('skip', c.name + ' · ' + c.lbl + ' · EV pelo payout REAL ' + (realEdge * 100).toFixed(1) + '%; mínimo ' + (requiredEdge * 100).toFixed(1) + '% · pulado');
+    aiRelease(15000); return false;
+  }
+  c.edge = realEdge;
+  if (ai.stage === 0) { if (!c.rt) ai.target = sgR(c.stake * (r - 1)); }
+  else {                                              // gale pelo payout REAL: se o retorno real exigir stake maior, corrige e repede a proposta
+    const need = aiGale(ai.cum, ai.target, r);
+    if (need > c.stake + .004 && !c.rt) {
+      if (need > balance || (ai.cfg.sl > 0 && ai.pl - need < -ai.cfg.sl)) { aiRelease(15000); aiHalt('Gale pelo retorno real passaria do saldo/Stop Loss'); return false; }
+      c.rt = true; c.stake = need; c.req.amount = need; aiDiary('info', 'Gale ajustado ao retorno real x' + r.toFixed(2) + ' → $' + need.toFixed(2), c.sym);
+      try { ws.send(JSON.stringify(c.req)); } catch (e) { aiFail('Falha ao reenviar a proposta', false); } return false;
+    }
+  }
+  c.rate = r; aiEv(c.stage ? 'gale' : 'signal', (c.stage ? 'GALE ' + c.stage : 'ENTRADA') + ' · ' + c.name + ' · ' + c.lbl, { name: c.name, lbl: c.lbl, stake: c.stake, stage: c.stage });
+  return true;
+}
+function aiBought() { const c = ai.cur; if (!ai.pending || !c) return; c.bought = true; ai.fails = 0; clearTimeout(ai.to); ai.to = setTimeout(() => { if (ai.pending) aiFail('Sem resultado do contrato', true); }, 90000); }
+function aiOnResult(won, profit, cc) {
+  clearTimeout(ai.to); const cur = ai.cur || {}; ai.pending = false; owner = null; ai.lastOp = Date.now(); ai.fails = 0; profit = Number(profit) || 0;
+  const paid = (cc && Number(cc.buy_price) > 0) ? Number(cc.buy_price) : (cur.stake || 0);
+  ai.pl = sgR(ai.pl + profit); ai.st[won ? 'w' : 'l']++;
+  if (cur.lblk) { const cs = ai.st.cs[cur.lblk] || (ai.st.cs[cur.lblk] = { n: 0, w: 0, ew: 0 }); cs.n++; if (won) cs.w++; cs.ew = Math.round((cs.ew + cur.prior) * 1000) / 1000; cs.vr = Math.round(((cs.vr || 0) + cur.prior * (1 - cur.prior)) * 1000) / 1000;
+    const zc = cs.n >= 20 && cs.vr > 0 ? (cs.w - cs.ew) / Math.sqrt(cs.vr) : 0;      // aprende com a perda: contrato muito abaixo do acaso fica 10 min de molho
+    if (zc < -2) { ai.avoid[cur.key] = Date.now() + 600000; aiDiary('info', cur.lblk + ' está ' + zc.toFixed(1) + ' desvios abaixo do acaso (' + cs.w + '/' + cs.n + ') · evitado por 10 min'); }
+    ai.st.ew = Math.round((ai.st.ew + cur.prior) * 1000) / 1000; }
+  ai.hist.unshift({ simbolo: cur.sym, contrato: cur.lbl, stake: paid, ganhou: won, lucro: profit }); ai.hist = ai.hist.slice(0, 30);
+  ai.log.unshift({ n: cur.seq, t: nowT(), name: (cur.name || '') + ' · ' + (cur.lbl || ''), k: cur.stage || 0, stake: paid, p: profit }); ai.log = ai.log.slice(0, 60);
+  if (won) { ai.st.lossRun = 0; ai.st.sw++; aiEv('win', 'GANHOU', { amt: profit, name: cur.name, lbl: cur.lbl, stage: cur.stage }); ai.stage = 0; ai.cum = 0; ai.lossSyms = []; }
+  else {
+    ai.cum = sgR(ai.cum + paid); if (cur.sym && !ai.lossSyms.includes(cur.sym)) ai.lossSyms.push(cur.sym);
+    if (cur.stage >= ai.cfg.gales) { ai.st.sl++; ai.st.lossRun = (Number(ai.st.lossRun) || 0) + 1; aiEv('loss', 'PERDEU a sequência', { amt: -paid, final: true }); ai.stage = 0; ai.cum = 0; ai.lossSyms = []; }
+    else { ai.stage++; aiEv('loss', 'PERDEU em ' + cur.name + ' · gale ' + ai.stage + ' em outra volatilidade', { amt: -paid }); }
+  }
+  ai.cur = null;
+  if (ai.cfg.tp > 0 && ai.pl >= ai.cfg.tp) aiHalt('Stop Win atingido');
+  else if (ai.cfg.sl > 0 && ai.pl <= -ai.cfg.sl) aiHalt('Stop Loss atingido');
+  // Sequência de perdas permanece apenas como métrica; não desliga mais o Auto-Trade.
+  brainSave(); sgSave();
+}
+function aiView() {
+  const c = ai.cfg, n = ai.st.w + ai.st.l, now = Date.now();
+  const scan = SYMBOLS.map(s => {
+    const en = !!c.syms[s.symbol], b = en ? aiBest(s.symbol) : null;
+    const ev = ai.eval[s.symbol] || {}, v1 = ev.h1 || {}, v2 = ev.h2 || {}; return { symbol: s.symbol, name: s.name, en, n: (ai.d[s.symbol] || []).length, valid1: Array.isArray(v1.recent) ? v1.recent.length : 0, valid2: Array.isArray(v2.recent) ? v2.recent.length : 0, trust1: aiTrust(s.symbol, 0), trust2: aiTrust(s.symbol, 1), drift: !!((v1.driftAt && v1.n - v1.driftAt < 500) || (v2.driftAt && v2.n - v2.driftAt < 500)), lbl: b ? b.k.lbl + ' · ' + b.dur + 't' : '', p: b ? b.p : 0, edge: b ? b.edge : null, rate: b ? b.rate : 0, explore: b ? !!b.explore : false, blocked: ai.stage > 0 && ai.lossSyms.includes(s.symbol), cool: (ai.bad[s.symbol] || 0) > now };
+  });
+  const top = scan.filter(x => x.en && x.edge !== null).sort((a, b) => b.edge - a.edge)[0];
+  const fs = (ai.cur && ai.cur.sym) || (top && top.symbol) || (SYMBOLS.find(s => c.syms[s.symbol]) || SYMBOLS[0]).symbol, pr = aiPredict(fs), fd = ai.d[fs] || [];
+  const fe = ai.eval[fs] || {}, fh1 = fe.h1 || { n: 0, mean: 0 }, fh2 = fe.h2 || { n: 0, mean: 0 }, tr = aiTrust(fs, 0), tr2 = aiTrust(fs, 1);
+  const mode = AI_MODES[c.mode], r0 = (top && top.rate) || 1.95;
+  return {
+    cfg: c, auto: ai.auto, pending: ai.pending, busy: !ai.pending && (sgPending || mx.pending || rn.pending || pt.pending), think: false, stage: ai.stage, cum: ai.cum, pl: ai.pl, st: ai.st,
+    log: ai.log.slice(0, 40), ev: ai.ev.slice(-6), halt: ai.halt, cur: ai.cur ? { name: ai.cur.name, lbl: ai.cur.lbl, stake: ai.cur.stake, stage: ai.cur.stage } : null,
+    diary: ai.diary, avoid: SYMBOLS.length ? AI_C.filter(k => (ai.avoid[k.key] || 0) > now).map(k => k.lbl) : [], scan, nextStake: ai.stage > 0 ? aiGale(ai.cum, ai.target, r0) : c.stake, plan: aiPlan(r0), r: r0, bal: balance, n, exp: ai.st.ew,
+    ready: scan.filter(x => x.en && x.lbl).length, real: accType === 'real',
+    modes: Object.keys(AI_MODES).map(k => ({ k, name: AI_MODES[k].name })), famN: AI_FAMN, need: .005, minChance: c.minChance,
+    brain: { neurons: NH, inputs: NI, outputs: NO, n1: fh1.n || 0, n2: fh2.n || 0, window1: Array.isArray(fh1.recent) ? fh1.recent.length : 0, window2: Array.isArray(fh2.recent) ? fh2.recent.length : 0, g1: Number((fh1.mean || 0).toFixed(5)), g2: Number((fh2.mean || 0).toFixed(5)), trust: Number(tr.toFixed(2)), trust2: Number(tr2.toFixed(2)), skill: Number((((fh1.recent || []).reduce((z, x) => z + x, 0) / Math.max(1, (fh1.recent || []).length)) * 100).toFixed(2)), lossRun: ai.st.lossRun || 0 },
+    focus: { name: (SYMBOLS.find(s => s.symbol === fs) || {}).name || fs, q1: pr ? Array.from(pr.q1, v => Math.round(v * 1000) / 10) : null, q2: pr ? Array.from(pr.q2, v => Math.round(v * 1000) / 10) : null, last: fd.slice(-24) },
+  };
+}
+function aiAction(b) {
+  const c = ai.cfg;
+  switch (b.m) {
+    case 'auto':
+      if (ai.auto) { ai.auto = false; aiEv('info', 'IA parada'); break; }
+      if (!authorized) { aiEv('info', 'Sem conexão com a Deriv'); break; }
+      if (accType === 'real') { aiEv('err', 'A IA 4.1 está bloqueada em conta REAL. Conecte uma conta DEMO.'); break; }
+      if (anyPending()) { aiEv('info', 'Aguarde a operação atual terminar'); break; }
+      stopOthers('ai');
+      ai.halt = ''; ai.bad = {}; ai.fails = 0; ai.lastOp = 0; ai.lastScan = 0; ai.stage = 0; ai.cum = 0; ai.lossSyms = []; ai.auto = true;
+      aiEv('info', 'IA operadora 4.3 ligada · modo ' + AI_MODES[c.mode].name); sgSub(); aiScan(); break;
+    case 'stake': { const v = engNum(b.v); if (isFinite(v)) c.stake = Math.min(100, Math.max(.35, sgR(v))); break; }
+    case 'gales': c.gales = 0; break;
+    case 'minChance': { const v = engNum(b.v); if (Number.isFinite(v)) c.minChance = Math.min(.90, Math.max(.55, v)); break; }
+    case 'minProfit': { const v = Math.round(engNum(b.v)); if (isFinite(v)) c.minProfit = Math.min(900, Math.max(0, v)); break; }
+    case 'cool': { const v = Math.round(engNum(b.v)); if ([2, 4, 8, 15].includes(v)) c.cool = v; break; }
+    case 'mode': if (AI_MODES[b.v]) c.mode = b.v; break;
+    case 'galeMode': if (b.v === 'full' || b.v === 'be') c.galeMode = b.v; break;
+    case 'fam': if (AI_FAMN[b.v]) { const on = Object.values(c.fam).filter(Boolean).length; if (!(c.fam[b.v] && on === 1)) c.fam[b.v] = !c.fam[b.v]; } break;
+    case 'dur': if (b.v === 1 || b.v === 2) { const k = 't' + b.v, o = b.v === 1 ? 't2' : 't1'; if (!(c.dur[k] && !c.dur[o])) c.dur[k] = !c.dur[k]; } break;
+    case 'tp': { const v = engNum(b.v); if (isFinite(v)) c.tp = Math.min(10000, Math.max(0, sgR(v))); break; }
+    case 'sl': { const v = engNum(b.v); if (isFinite(v)) c.sl = Math.min(10000, Math.max(1, sgR(v))); break; }
+    case 'sym': if (SYMBOLS.some(s => s.symbol === b.s)) { c.syms[b.s] = !c.syms[b.s]; sgSub(); } break;
+    case 'all': { const all = SYMBOLS.every(s => c.syms[s.symbol]); SYMBOLS.forEach(s => c.syms[s.symbol] = !all); sgSub(); break; }
+    case 'brainreset': if (!ai.pending) { brainInit(); ai.eval = {}; brainSave(); sgSave(); aiEv('info', 'Cérebro e validação zerados · a rede recomeça a aprender do zero'); } break;
+    case 'new':
+      if (ai.pending) { aiEv('info', 'Aguarde a operação atual terminar'); break; }
+      ai.pl = 0; ai.st = { w: 0, l: 0, sw: 0, sl: 0, vw: 0, vl: 0, ew: 0, cs: {}, lossRun: 0 }; ai.log = []; ai.seq = 0; ai.hist = []; ai.diary = []; ai.halt = ''; ai.stage = 0; ai.cum = 0; ai.lossSyms = []; ai.avoid = {};
+      aiEv('info', 'Nova sessão'); break;
+  }
+  sgSave();
+}
+
+/* ---------- conexão com a Deriv (REST -> OTP -> WebSocket) ---------- */
+let ws = null, authorized = false, balance = 0, currency = 'USD', acct = null, connectId = 0, reconnectTries = 0, reconnectTimer = null, connErr = '';
+function scheduleReconnect() { clearTimeout(reconnectTimer); const d = Math.min(30000, 3000 * (++reconnectTries)); reconnectTimer = setTimeout(connect, d); }
+async function connect() {
+  if (!TOKEN || !APP_ID) { connErr = 'Defina DERIV_TOKEN e DERIV_APP_ID'; return; }
+  const my = ++connectId; clearTimeout(reconnectTimer);
+  if (ws) { ws.__manual = true; try { ws.close(); } catch (e) {} }
+  authorized = false;
+  const headers = { Authorization: 'Bearer ' + TOKEN, 'Deriv-App-ID': APP_ID };
+  try {
+    const r = await fetch(API_BASE + '/trading/v1/options/accounts', { headers });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j.errors && j.errors[0] && j.errors[0].message) || ('Erro ' + r.status + ' ao listar contas'));
+    const list = Array.isArray(j.data) ? j.data : (j.data ? [j.data] : []);
+    const acc = list.find(a => a.account_type === accType && a.status !== 'inactive');
+    if (!acc) throw new Error('Nenhuma conta ' + accType + ' ativa encontrada para este token');
+    const o = await fetch(`${API_BASE}/trading/v1/options/accounts/${acc.account_id}/otp`, { method: 'POST', headers });
+    const oj = await o.json().catch(() => ({}));
+    if (!o.ok || !oj.data || !oj.data.url) throw new Error((oj.errors && oj.errors[0] && oj.errors[0].message) || ('Erro ' + o.status + ' ao obter OTP'));
+    if (my !== connectId) return;
+    openSocket(oj.data.url, acc);
+  } catch (e) {
+    if (my !== connectId) return;
+    connErr = e.message; log('Falha ao conectar:', e.message); scheduleReconnect();
+  }
+}
+function openSocket(url, acc) {
+  const sock = ws = new WebSocket(url);
+  sock.on('open', () => {
+    authorized = true; reconnectTries = 0; connErr = ''; acct = acc; currency = acc.currency || 'USD'; balance = Number(acc.balance) || 0;
+    sock.__subs = new Set(); sock.__hist = new Set(); sock.__histMx = new Set(); sock.__histRn = new Set(); sock.__histPt = new Set(); sock.__histAi = new Set(); sock.__histSn = new Set(); ai.d = {}; ai.ts = {}; sg.d = {}; sg.p = {}; mx.d = {}; mx.ts = {}; rn.d = {}; rn.ts = {}; rn.vp = []; pt.d = {}; pt.ts = {};
+    sock.__ping = setInterval(() => { if (sock.readyState === 1) sock.send(JSON.stringify({ ping: 1 })); }, 20000);
+    log('Conectado na Deriv · conta', acc.account_type, acc.account_id);
+    sock.send(JSON.stringify({ balance: 1, subscribe: 1 }));
+    sgSub();
+  });
+  sock.on('message', d => { if (sock === ws) onMsg(sock, d.toString()); });
+  sock.on('error', e => log('Erro no WebSocket:', e.message));
+  sock.on('close', () => {
+    clearInterval(sock.__ping);
+    if (sock.__manual || ws !== sock) return;
+    authorized = false; log('Conexão com a Deriv caiu; reconectando');
+    if (sgPending) sgFail(lastTrade && lastTrade.sig, 'Conexão caiu durante a operação');
+    if (mx.pending) mxFail('Conexão caiu durante a operação', true);
+    if (rn.pending) rnFail('Conexão caiu durante a operação', true);
+    if (pt.pending) ptFail('Conexão caiu durante a operação', true);
+    if (ai.pending) aiFail('Conexão caiu durante a operação', true);
+    if (sniper.pending) sniperFail('Conexão caiu durante operação Sniper');
+    ai.thinking = false;
+    scheduleReconnect();
+  });
+}
+function sgSub() {
+  if (!ws || ws.readyState !== 1 || !authorized) return;
+  SYMBOLS.forEach(s => {
+    const y = s.symbol, a = sg.syms[y], m = mx.cfg.syms[y], r = rn.cfg.syms[y], p = pt.cfg.syms[y], q = ai.cfg.syms[y];
+    // O Sniper coleta ticks em todos os índices habilitados, sem enviar ordens.
+    if (!a && !m && !r && !p && !q && !sniper.enabled) return;
+    if (!ws.__subs.has(y)) { ws.__subs.add(y); ws.send(JSON.stringify({ ticks: y, subscribe: 1 })); }
+    if (a && !ws.__hist.has(y)) { ws.__hist.add(y); ws.send(JSON.stringify({ ticks_history: y, count: 300, end: 'latest', style: 'ticks', passthrough: { sg: 1 } })); }
+    if (m && !ws.__histMx.has(y)) { ws.__histMx.add(y); ws.send(JSON.stringify({ ticks_history: y, count: 300, end: 'latest', style: 'ticks', passthrough: { mx: 1 } })); }
+    if (r && !ws.__histRn.has(y)) { ws.__histRn.add(y); ws.send(JSON.stringify({ ticks_history: y, count: 120, end: 'latest', style: 'ticks', passthrough: { rn: 1 } })); }
+    if (p && !ws.__histPt.has(y)) { ws.__histPt.add(y); ws.send(JSON.stringify({ ticks_history: y, count: 120, end: 'latest', style: 'ticks', passthrough: { pt: 1 } })); }
+    if (q && !ws.__histAi.has(y)) { ws.__histAi.add(y); ws.send(JSON.stringify({ ticks_history: y, count: 120, end: 'latest', style: 'ticks', passthrough: { ai: 1 } })); }
+    if (sniper.enabled && !ws.__histSn.has(y)) { ws.__histSn.add(y); ws.send(JSON.stringify({ ticks_history: y, count: 300, end: 'latest', style: 'ticks', passthrough: { sn: 1 } })); }
+  });
+}
+function onMsg(sock, raw) {
+  let m; try { m = JSON.parse(raw); } catch (e) { return; }
+  if (m.error) {
+    const ord = m.msg_type === 'proposal' || m.msg_type === 'buy', em = m.error.message || 'Erro na ordem';
+    const ptErr = ord || !m.msg_type || !!(m.echo_req && m.echo_req.passthrough && m.echo_req.passthrough.pt);   // erro sem msg_type também destrava
+    if (ptErr && owner === 'pt' && pt.pending && pt.cur && !pt.cur.bought) {
+      log('[cacador] ERRO Deriv:', JSON.stringify(m.error), '| req:', JSON.stringify(m.echo_req || {}));
+      ptFail(em, false);
+    }
+    else if (ord && owner === 'rn' && rn.pending) rnFail(em, false);
+    else if (ord && owner === 'ai' && ai.pending) aiFail(em, false);
+    else if (ord && owner === 'mx' && mx.pending) mxFail(em, false);
+    else if (ord && sgPending) sgFail(lastTrade && lastTrade.sig, em);
+    else log('Deriv:', m.msg_type || '', m.error.message || '');
+    return;
+  }
+  switch (m.msg_type) {
+    case 'tick': {
+      const t = m.tick; if (!t) break;
+      const sym = t.symbol || t.underlying_symbol, q = Number(t.quote), pip = t.pip_size !== undefined ? t.pip_size : 2;
+      const dg = Number(q.toFixed(pip).slice(-1)); sniperTick(sym, q, pip); sniperPersist(); sgTick(sym, dg, q); mxTick(sym, dg); rnTick(sym, dg); ptTick(sym, dg); aiTick(sym, dg); break;
+    }
+    case 'balance': if (m.balance && m.balance.balance !== undefined) { balance = Number(m.balance.balance); if (m.balance.currency) currency = m.balance.currency; } break;
+    case 'history': {
+      const pth = m.echo_req && m.echo_req.passthrough; if (!pth || !m.history) break;
+      const sym = m.echo_req.ticks_history, pip = m.pip_size || 2, pr = m.history.prices.map(Number);
+      if (pth.sg) {
+        sg.d[sym] = (sg.d[sym] || []).concat(pr.map(q => Number(q.toFixed(pip).slice(-1))).reverse()).slice(0, 500);
+        sg.p[sym] = pr.slice(-40).concat(sg.p[sym] || []).slice(-40);
+      }
+      if (pth.mx) mx.d[sym] = pr.map(q => Number(q.toFixed(pip).slice(-1))).concat(mx.d[sym] || []).slice(-300);
+      if (pth.rn) rn.d[sym] = pr.map(q => Number(q.toFixed(pip).slice(-1))).concat(rn.d[sym] || []).slice(-120);   // cronológico: antigo → recente
+      if (pth.ai) { ai.d[sym] = pr.map(q => Number(q.toFixed(pip).slice(-1))).concat(ai.d[sym] || []).slice(0, 150); }
+      if (pth.pt) pt.d[sym] = pr.map(q => Number(q.toFixed(pip).slice(-1))).concat(pt.d[sym] || []).slice(-120);
+      if (pth.sn) sniper.data[sym] = pr.slice(-300).map(q => ({ q, d: Number(q.toFixed(pip).slice(-1)) }));
+      break;
+    }
+    case 'buy':
+      if (m.buy) { if (owner === 'sn' && sniper.pending) sniperBought(m); else if (owner === 'pt' && pt.pending) ptBought(); else if (owner === 'rn' && rn.pending) rnBought(); else if (owner === 'ai' && ai.pending) aiBought(); }
+      break;
+    case 'proposal':
+      if (m.proposal) {
+        const go = () => sock.send(JSON.stringify({ buy: m.proposal.id, price: m.proposal.ask_price, subscribe: 1 }));
+        if (owner === 'pt' && pt.pending) { if (ptProposal(m)) { log('[cacador] buy enviado:', m.proposal.id); go(); } }
+        else if (owner === 'rn' && rn.pending) { if (rnProposal(m)) go(); }
+        else if (owner === 'sn' && sniper.pending) { if (sniperProposal(m)) sock.send(JSON.stringify({ buy:m.proposal.id, price:m.proposal.ask_price, subscribe:1, passthrough:{sn:1} })); }
+        else if (owner === 'ai' && ai.pending) { if (aiProposal(m)) go(); }
+        else if (owner === 'mx' && mx.pending) { mxLearn(m); go(); }
+        else if (sgPending) go();
+      } break;
+    case 'proposal_open_contract': {
+      const c = m.proposal_open_contract;
+      if (c && (c.status === 'sold' || c.is_sold)) {
+        const won = Number(c.profit) > 0;
+        if (owner === 'sn' && sniper.pending) sniperOnResult(c);
+        else if (owner === 'pt' && pt.pending) ptOnResult(won, c.profit, c);
+        else if (owner === 'rn' && rn.pending) rnOnResult(won, c.profit, c);
+        else if (owner === 'ai' && ai.pending) aiOnResult(won, c.profit, c);
+        else if (owner === 'mx' && mx.pending) mxOnResult(won, c.profit, c);
+        else if (sgPending) sgOnResult(won, c.profit, c);
+      } break;
+    }
+  }
+}
+
+/* ---------- servidor HTTP (painel + API com senha) ---------- */
+const sha = x => crypto.createHash('sha256').update(String(x)).digest();
+const sessions = new Set(), fails = new Map();
+const ipOf = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+function readBody(req) { return new Promise((res, rej) => { let b = ''; req.on('data', d => { b += d; if (b.length > 10000) { rej(new Error('big')); req.destroy(); } }); req.on('end', () => { try { res(b ? JSON.parse(b) : {}); } catch (e) { res({}); } }); }); }
+const send = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); };
+const authed = req => sessions.has(String(req.headers['x-token'] || ''));
+const PANEL = fs.readFileSync(path.join(__dirname, 'painel.html'));
+http.createServer(async (req, res) => {
+  try {
+    const url = (req.url || '/').split('?')[0];
+    if (req.method === 'GET' && (url === '/' || url === '/index.html')) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); return res.end(PANEL); }
+    if (req.method === 'GET' && url === '/health') { res.writeHead(200); return res.end('ok'); }
+    if (req.method === 'POST' && url === '/api/login') {
+      const ip = ipOf(req), f = fails.get(ip) || { n: 0, until: 0 };
+      if (f.until > Date.now()) return send(res, 429, { error: 'Muitas tentativas. Aguarde alguns minutos.' });
+      const b = await readBody(req);
+      if (crypto.timingSafeEqual(sha(b.senha || ''), sha(SENHA))) {
+        fails.delete(ip); const t = crypto.randomBytes(24).toString('hex'); sessions.add(t);
+        if (sessions.size > 20) sessions.delete(sessions.values().next().value);
+        return send(res, 200, { token: t });
+      }
+      f.n++; if (f.n >= 5) { f.until = Date.now() + 10 * 60 * 1000; f.n = 0; } fails.set(ip, f);
+      return send(res, 401, { error: 'Senha incorreta' });
+    }
+    if (url === '/api/state' && req.method === 'GET') { if (!authed(req)) return send(res, 401, { error: 'login' }); return send(res, 200, snapshot()); }
+    if (url === '/api/do' && req.method === 'POST') {
+      if (!authed(req)) return send(res, 401, { error: 'login' });
+      doAction(await readBody(req)); return send(res, 200, snapshot());
+    }
+    res.writeHead(404); res.end('not found');
+  } catch (e) { log('Erro HTTP:', e.message); try { send(res, 500, { error: 'erro' }); } catch (x) {} }
+}).listen(PORT, () => log('Painel ouvindo na porta', PORT, '· conta', accType));
+
+setInterval(sgLoop, 1000);
+setInterval(sniperPersist, 30000);
+connect();
+process.on('unhandledRejection', e => log('unhandledRejection', e && e.message));
+process.on('uncaughtException', e => log('uncaughtException', e && e.message));
