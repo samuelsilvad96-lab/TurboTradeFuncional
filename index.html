@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Painel do Robô IQ Option</title>
+<style>
+  :root{--bg:#0c1117;--painel:#151c26;--borda:#243041;--texto:#e6edf5;--suave:#8a99ad;
+        --azul:#3d8bff;--verde:#22c55e;--vermelho:#ef4444;--amarelo:#f5b942;color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--texto);font:15px/1.45 "Segoe UI",system-ui,sans-serif;padding:14px}
+  .wrap{max-width:1000px;margin:0 auto;display:grid;gap:12px}
+  h1{font-size:20px;margin:0}
+  h2{font-size:15px;margin:0 0 10px;color:var(--suave);font-weight:600}
+  .topo{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  .sub{color:var(--suave);font-size:13px;margin:2px 0 0}
+  .card{background:var(--painel);border:1px solid var(--borda);border-radius:10px;padding:14px}
+  details.card>summary{cursor:pointer;font-weight:600;color:var(--suave);list-style:none}
+  details.card[open]>summary{margin-bottom:10px}
+  .grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+  label{display:block;font-size:12px;color:var(--suave);margin-bottom:4px}
+  input,select{width:100%;background:#0e141c;border:1px solid var(--borda);border-radius:7px;color:var(--texto);padding:9px 10px;font:inherit}
+  input:focus,select:focus,button:focus-visible{outline:2px solid var(--azul);outline-offset:1px}
+  button{border:0;border-radius:7px;padding:10px 14px;font:inherit;font-weight:600;color:#fff;background:var(--azul);cursor:pointer}
+  button.verde{background:var(--verde);color:#04210f}
+  button.vermelho{background:var(--vermelho)}
+  button.cinza{background:#2a3647}
+  button.mini{padding:5px 10px;font-size:12px}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .linha{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+  .linha>*{flex:1 1 150px}
+  .linha>button{flex:0 0 auto}
+  .num{font-size:22px;font-weight:700}
+  .pos{color:var(--verde)}.neg{color:var(--vermelho)}
+  .pilula{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600;background:#2a3647}
+  .pilula.on{background:#0f3d24;color:var(--verde)}
+  .pilula.off{background:#3d1717;color:var(--vermelho)}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{padding:5px 11px;border-radius:99px;border:1px solid var(--borda);background:#0e141c;color:var(--suave);font-size:13px;font-weight:500}
+  .chip.sel{background:#14315f;border-color:var(--azul);color:#cfe1ff}
+  .desc{font-size:13px;color:var(--suave);margin:6px 0 0}
+  #msg{min-height:20px;font-size:13px;color:var(--amarelo);margin-top:8px}
+  .aviso{font-size:12px;color:var(--suave);margin:8px 0 0}
+  .tab{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:7px 8px;text-align:left;border-bottom:1px solid var(--borda);white-space:nowrap}
+  th{color:var(--suave);font-weight:600}
+  #logs{background:#080c11;border:1px solid var(--borda);border-radius:8px;height:240px;overflow:auto;padding:10px;
+        font:12.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+  svg{width:100%;height:70px;display:block}
+  .vazio{color:var(--suave);font-size:13px;padding:6px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="topo">
+    <div>
+      <h1>Painel do Robô IQ Option</h1>
+      <p class="sub">Escolha a estratégia, os ativos e confira o catalogador antes de operar. Comece pela conta de treinamento.</p>
+    </div>
+    <div><span id="pConexao" class="pilula off">desconectado</span> <span id="pRobo" class="pilula">parado</span></div>
+  </div>
+
+  <details class="card" id="boxConexao" open>
+    <summary>Conexão (servidor e login)</summary>
+    <div class="linha">
+      <div><label for="url">URL pública do Railway</label>
+        <input id="url" type="url" placeholder="https://meu-robo.up.railway.app" autocomplete="off"></div>
+      <div><label for="token">Token de acesso (opcional)</label>
+        <input id="token" type="password" autocomplete="off"></div>
+    </div>
+    <div class="linha" style="margin-top:10px">
+      <div><label for="email">E-mail IQ Option</label><input id="email" type="email" autocomplete="username"></div>
+      <div><label for="senha">Senha</label><input id="senha" type="password" autocomplete="current-password"></div>
+      <div><label for="conta">Conta</label>
+        <select id="conta"><option value="PRACTICE">Conta Treinamento</option><option value="REAL">Conta Real</option></select></div>
+      <button id="btnConectar">Conectar</button>
+      <button id="btnDesconectar" class="cinza">Desconectar</button>
+    </div>
+    <p class="aviso">A senha vai só para o seu servidor, fica na memória dele e não é salva neste navegador.</p>
+  </details>
+
+  <div class="card">
+    <h2>Resumo</h2>
+    <div class="grid">
+      <div><label>Saldo</label><div id="saldo" class="num">-</div></div>
+      <div><label>Lucro da sessão</label><div id="lucro" class="num">0.00</div></div>
+      <div><label>Placar (Win x Loss)</label><div class="num"><span id="wins" class="pos">0</span> x <span id="losses" class="neg">0</span></div></div>
+      <div><label>Taxa de acerto</label><div id="taxa" class="num">-</div></div>
+      <div><label>Próxima entrada em</label><div id="proxima" class="num">-</div></div>
+      <div><label>Nível do Martingale</label><div id="nivel" class="num">0</div></div>
+      <div><label>Modo / loss virtual</label><div id="modo" class="num">-</div></div>
+    </div>
+    <p class="aviso" style="margin-top:12px">Estratégia ativa: <b id="estAtiva">nenhuma</b> | Ativos: <b id="ativosAtivos">-</b></p>
+    <svg id="curva" viewBox="0 0 300 70" preserveAspectRatio="none" aria-label="Curva de lucro"></svg>
+  </div>
+
+  <div class="card">
+    <h2>Controles do robô</h2>
+    <label for="estrategia">Estratégia</label>
+    <select id="estrategia"></select>
+    <p class="desc" id="descEst"></p>
+
+    <label style="margin-top:12px">Ativos (toque para escolher, até 10)</label>
+    <div class="chips" id="chips"></div>
+    <div class="linha" style="margin-top:8px">
+      <div><input id="novoAtivo" placeholder="Outro ativo, ex.: EURUSD-OTC" autocapitalize="characters"></div>
+      <button id="btnAddAtivo" class="cinza">Adicionar</button>
+    </div>
+    <p class="aviso">No fim de semana o forex fecha: use os ativos terminados em -OTC.</p>
+
+    <div class="grid" style="margin-top:12px">
+      <div><label for="entrada">Valor de entrada</label><input id="entrada" type="number" min="1" step="0.01" value="2"></div>
+      <div><label for="martingale">Níveis de Martingale</label><input id="martingale" type="number" min="0" max="6" step="1" value="2"></div>
+      <div><label for="fator">Fator do Martingale</label><input id="fator" type="number" min="1" max="5" step="0.1" value="2"></div>
+      <div><label for="stopwin">Stop Win</label><input id="stopwin" type="number" min="1" step="0.01" value="20"></div>
+      <div><label for="stoploss">Stop Loss</label><input id="stoploss" type="number" min="1" step="0.01" value="20"></div>
+      <div><label for="payoutmin">Payout mínimo (%)</label><input id="payoutmin" type="number" min="0" max="100" step="1" value="70"></div>
+      <div><label for="lossvirtual">Loss virtual (0 = desligado, máx. 20)</label><input id="lossvirtual" type="number" min="0" max="20" step="1" value="0"></div>
+    </div>
+    <div class="linha" style="margin-top:12px">
+      <button id="btnIniciar" class="verde">Iniciar robô</button>
+      <button id="btnParar" class="vermelho">Parar robô</button>
+    </div>
+    <div id="msg" role="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>Catalogador (testa as estratégias nas velas recentes)</h2>
+    <div class="linha">
+      <button id="btnCatalogar">Catalogar ativos selecionados</button>
+      <div id="catMsg" class="aviso" style="flex:1 1 200px;margin:0">Usa os ativos escolhidos acima e os níveis de Martingale.</div>
+    </div>
+    <div class="tab" style="margin-top:10px">
+      <table id="tabCat"><thead><tr><th>Ativo</th><th>Estratégia</th><th>Sinais</th><th>Acerto direto</th><th>Acerto c/ gale</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+    <p class="aviso">Com payout de 80 a 90% é preciso acertar mais de ~54% (direto) para empatar. Resultado passado não garante o futuro: use o catalogador como referência, não como promessa.</p>
+  </div>
+
+  <div class="card">
+    <h2>Histórico de operações</h2>
+    <div class="tab">
+      <table id="tabHist"><thead><tr><th>Hora</th><th>Ativo</th><th>Estratégia</th><th>Direção</th><th>Valor</th><th>Nível</th><th>Resultado</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div id="histVazio" class="vazio">Nenhuma operação nesta sessão.</div>
+  </div>
+
+  <div class="card">
+    <h2>Logs em tempo real</h2>
+    <div id="logs" aria-live="polite"></div>
+  </div>
+
+</div>
+
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const EST = {
+    mhi1:{nome:"MHI 1 (minoria)", d:"Entra no início de cada bloco de 5 minutos, na cor minoritária das 3 últimas velas M1 do bloco anterior."},
+    mhi2:{nome:"MHI 2 (minoria, 2ª vela)", d:"Mesma análise do MHI 1, mas entra um minuto depois (2ª vela do bloco)."},
+    mhi3:{nome:"MHI 3 (minoria, 3ª vela)", d:"Mesma análise do MHI 1, mas entra dois minutos depois (3ª vela do bloco)."},
+    mhi1_maioria:{nome:"MHI 1 (maioria)", d:"Inverso do MHI: entra na cor que foi maioria nas 3 velas anteriores."},
+    c3:{nome:"C3 / Três Vizinhos", d:"Olha a 3ª vela do bloco e entra na 4ª, na mesma direção da 3ª."}
+  };
+  const PADRAO = ["EURUSD","EURGBP","GBPUSD","USDJPY","AUDCAD","EURUSD-OTC","GBPUSD-OTC","EURJPY-OTC"];
+  let ativos = [], selecionados = new Set(), timer = null, proxima = null, proximaT = 0;
+
+  function ls(k, v){ try{ if (v === undefined) return localStorage.getItem("robo2_"+k); localStorage.setItem("robo2_"+k, v); }catch(e){} return null; }
+
+  ["url","token","entrada","martingale","fator","stopwin","stoploss","payoutmin","lossvirtual","conta"].forEach(k => {
+    const v = ls(k); if (v !== null) $(k).value = v;
+    $(k).addEventListener("change", () => ls(k, $(k).value));
+  });
+
+  Object.keys(EST).forEach(id => { const o = document.createElement("option"); o.value = id; o.textContent = EST[id].nome; $("estrategia").appendChild(o); });
+  const estSalva = ls("estrategia"); if (estSalva && EST[estSalva]) $("estrategia").value = estSalva;
+  function descEst(){ $("descEst").textContent = EST[$("estrategia").value].d; ls("estrategia", $("estrategia").value); }
+  $("estrategia").addEventListener("change", descEst); descEst();
+
+  try { ativos = JSON.parse(ls("ativos")) || []; selecionados = new Set(JSON.parse(ls("sel")) || ["EURUSD"]); } catch(e){}
+  PADRAO.forEach(a => { if (!ativos.includes(a)) ativos.push(a); });
+  function salvarAtivos(){ ls("ativos", JSON.stringify(ativos)); ls("sel", JSON.stringify([...selecionados])); }
+  function desenharChips(){
+    const box = $("chips"); box.textContent = "";
+    ativos.forEach(a => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "chip" + (selecionados.has(a) ? " sel" : ""); b.textContent = a;
+      b.onclick = () => { if (selecionados.has(a)) selecionados.delete(a); else if (selecionados.size < 10) selecionados.add(a); salvarAtivos(); desenharChips(); };
+      box.appendChild(b);
+    });
+  }
+  desenharChips();
+  $("btnAddAtivo").onclick = () => {
+    const v = $("novoAtivo").value.trim().toUpperCase();
+    if (!v) return;
+    if (!ativos.includes(v)) ativos.push(v);
+    if (selecionados.size < 10) selecionados.add(v);
+    $("novoAtivo").value = ""; salvarAtivos(); desenharChips();
+  };
+
+  const base = () => $("url").value.trim().replace(/\/+$/,"");
+  const msg = t => { $("msg").textContent = t || ""; };
+  const fmt = n => (n === null || n === undefined) ? "-" : Number(n).toFixed(2);
+
+  async function chamar(caminho, metodo, corpo){
+    if (!base()) throw new Error("Cole a URL do Railway na seção Conexão.");
+    const headers = {"Content-Type":"application/json"};
+    if ($("token").value) headers["X-Token"] = $("token").value;
+    const r = await fetch(base()+caminho, {method:metodo, headers, body: corpo ? JSON.stringify(corpo) : undefined});
+    let dados = {};
+    try { dados = await r.json(); } catch(e){}
+    if (!r.ok) throw new Error(typeof dados.detail === "string" ? dados.detail : ("Erro "+r.status));
+    return dados;
+  }
+
+  function celula(tr, texto, classe){ const td = document.createElement("td"); td.textContent = texto; if (classe) td.className = classe; tr.appendChild(td); return td; }
+
+  function desenharCurva(pontos){
+    const svg = $("curva"); svg.textContent = "";
+    if (!pontos || pontos.length < 2) return;
+    const min = Math.min(0, ...pontos), max = Math.max(0, ...pontos), faixa = (max - min) || 1;
+    const ns = "http://www.w3.org/2000/svg";
+    const y0 = 66 - ((0 - min) / faixa) * 62;
+    const z = document.createElementNS(ns, "line");
+    z.setAttribute("x1",0); z.setAttribute("x2",300); z.setAttribute("y1",y0); z.setAttribute("y2",y0);
+    z.setAttribute("stroke","#2a3647"); z.setAttribute("stroke-dasharray","3 3"); svg.appendChild(z);
+    const pts = pontos.map((v,i) => (i/(pontos.length-1)*300).toFixed(1)+","+(66-((v-min)/faixa)*62).toFixed(1)).join(" ");
+    const p = document.createElementNS(ns, "polyline");
+    p.setAttribute("points", pts); p.setAttribute("fill","none");
+    p.setAttribute("stroke", pontos[pontos.length-1] >= 0 ? "#22c55e" : "#ef4444"); p.setAttribute("stroke-width","2");
+    p.setAttribute("vector-effect","non-scaling-stroke"); svg.appendChild(p);
+  }
+
+  async function atualizar(){
+    try {
+      const s = await chamar("/status","GET");
+      $("pConexao").textContent = s.conectado ? "conectado ("+(s.conta==="REAL"?"real":"treino")+")" : "desconectado";
+      $("pConexao").className = "pilula " + (s.conectado ? "on" : "off");
+      $("pRobo").textContent = s.rodando ? s.situacao : "parado";
+      $("pRobo").className = "pilula " + (s.rodando ? "on" : "");
+      $("saldo").textContent = fmt(s.saldo);
+      const l = $("lucro"); l.textContent = fmt(s.lucro); l.className = "num " + (s.lucro > 0 ? "pos" : s.lucro < 0 ? "neg" : "");
+      $("wins").textContent = s.wins; $("losses").textContent = s.losses; $("nivel").textContent = s.nivel; $("modo").textContent = s.modo || "-";
+      $("taxa").textContent = s.taxa === null ? "-" : s.taxa + "%";
+      $("estAtiva").textContent = s.estrategia_nome || "nenhuma";
+      $("ativosAtivos").textContent = (s.ativos && s.ativos.length) ? s.ativos.join(", ") : "-";
+      proxima = s.proxima_em; proximaT = Date.now();
+      desenharCurva(s.curva);
+
+      const tb = $("tabHist").tBodies[0]; tb.textContent = "";
+      s.historico.forEach(h => {
+        const tr = document.createElement("tr");
+        celula(tr,h.hora); celula(tr,h.ativo); celula(tr,(EST[h.estrategia]||{nome:h.estrategia}).nome);
+        celula(tr,h.direcao.toUpperCase()); celula(tr,h.virtual?"virtual":fmt(h.valor)); celula(tr,h.virtual?"Virtual":(h.nivel===0?"Entrada":"Gale "+h.nivel));
+        celula(tr,h.virtual ? h.resultado+" (virtual)" : h.resultado+" "+(h.lucro>0?"+":"")+fmt(h.lucro), h.resultado==="WIN"?"pos":h.resultado==="LOSS"?"neg":"");
+        tb.appendChild(tr);
+      });
+      $("histVazio").style.display = s.historico.length ? "none" : "block";
+
+      const box = $("logs"); const embaixo = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.textContent = s.logs.join("\n"); if (embaixo) box.scrollTop = box.scrollHeight;
+    } catch(e){
+      $("pConexao").textContent = "sem resposta"; $("pConexao").className = "pilula off";
+    }
+  }
+  function iniciarAtualizacao(){ if (timer) clearInterval(timer); atualizar(); timer = setInterval(atualizar, 3000); }
+
+  setInterval(() => {
+    if (proxima === null || proxima === undefined) { $("proxima").textContent = "-"; return; }
+    const r = Math.max(0, proxima - Math.floor((Date.now() - proximaT) / 1000));
+    $("proxima").textContent = Math.floor(r/60) + ":" + String(r%60).padStart(2,"0");
+  }, 1000);
+
+  $("btnConectar").onclick = async () => {
+    msg("Conectando..."); $("btnConectar").disabled = true;
+    try {
+      const r = await chamar("/conectar","POST",{email:$("email").value.trim(), senha:$("senha").value, conta:$("conta").value});
+      $("senha").value = ""; msg("Conectado. Saldo: " + fmt(r.saldo));
+      $("boxConexao").open = false; iniciarAtualizacao();
+    } catch(e){ msg(e.message); }
+    $("btnConectar").disabled = false;
+  };
+  $("btnDesconectar").onclick = async () => {
+    try { await chamar("/desconectar","POST"); msg("Desconectado e credenciais apagadas do servidor."); atualizar(); } catch(e){ msg(e.message); }
+  };
+  $("btnIniciar").onclick = async () => {
+    try {
+      if (!selecionados.size) throw new Error("Escolha ao menos um ativo.");
+      if ($("conta").value === "REAL" && !confirm("Você vai operar na CONTA REAL. Confirma?")) return;
+      await chamar("/iniciar","POST",{
+        estrategia:$("estrategia").value, ativos:[...selecionados],
+        entrada:parseFloat($("entrada").value), martingale:parseInt($("martingale").value,10),
+        fator:parseFloat($("fator").value), stop_win:parseFloat($("stopwin").value),
+        stop_loss:parseFloat($("stoploss").value), payout_min:parseFloat($("payoutmin").value),
+        loss_virtual:Math.min(20, Math.max(0, parseInt($("lossvirtual").value,10)||0))
+      });
+      msg("Robô iniciado."); iniciarAtualizacao();
+    } catch(e){ msg(e.message); }
+  };
+  $("btnParar").onclick = async () => {
+    try { await chamar("/parar","POST"); msg("Parando o robô..."); atualizar(); } catch(e){ msg(e.message); }
+  };
+
+  // ---- catalogador
+  function desenharCatalogo(c){
+    const tb = $("tabCat").tBodies[0]; tb.textContent = "";
+    (c.itens || []).forEach(it => {
+      const tr = document.createElement("tr");
+      celula(tr,it.ativo); celula(tr,it.nome); celula(tr,it.sinais);
+      celula(tr,it.taxa0+"%", it.taxa0>=54?"pos":"neg"); celula(tr,it.taxaG+"%", it.taxaG>=85?"pos":"");
+      const td = document.createElement("td"); const b = document.createElement("button");
+      b.className = "mini cinza"; b.textContent = "Usar";
+      b.onclick = () => { $("estrategia").value = it.estrategia; descEst(); selecionados = new Set([it.ativo]);
+        if (!ativos.includes(it.ativo)) ativos.push(it.ativo); salvarAtivos(); desenharChips(); msg("Selecionado: "+it.nome+" em "+it.ativo); window.scrollTo({top:0,behavior:"smooth"}); };
+      td.appendChild(b); tr.appendChild(td); tb.appendChild(tr);
+    });
+  }
+  async function esperarCatalogo(){
+    try {
+      const c = await chamar("/catalogo","GET");
+      $("catMsg").textContent = c.msg + (c.quando ? " ("+c.quando+")" : "");
+      if (c.status === "rodando") { setTimeout(esperarCatalogo, 2500); return; }
+      $("btnCatalogar").disabled = false; desenharCatalogo(c);
+    } catch(e){ $("catMsg").textContent = e.message; $("btnCatalogar").disabled = false; }
+  }
+  $("btnCatalogar").onclick = async () => {
+    try {
+      if (!selecionados.size) throw new Error("Escolha ao menos um ativo acima.");
+      $("btnCatalogar").disabled = true; $("catMsg").textContent = "Iniciando...";
+      await chamar("/catalogar","POST",{ativos:[...selecionados], gale:parseInt($("martingale").value,10)||0, velas:1000});
+      setTimeout(esperarCatalogo, 1500);
+    } catch(e){ $("catMsg").textContent = e.message; $("btnCatalogar").disabled = false; }
+  };
+
+  if (base()) iniciarAtualizacao();
+})();
+</script>
+</body>
+</html>
